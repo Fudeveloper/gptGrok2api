@@ -49,21 +49,25 @@ apiClient.interceptors.request.use(
 apiClient.interceptors.response.use(
   (response) => response.data,
   async (error: AxiosError) => {
-    const reqConfig = error.config as (typeof error.config & { __st2atRetried?: boolean }) | undefined
+    const reqConfig = error.config as (typeof error.config & { __st2atRetryCount?: number }) | undefined
     const transientStatus = error.response?.status
     const method = String(reqConfig?.method || 'get').toLowerCase()
     const isJsonPayload = Boolean(error.response?.data && typeof error.response.data === 'object')
+    const retryCount = reqConfig?.__st2atRetryCount || 0
+    const isTransientGateway = !isJsonPayload && (transientStatus === 502 || transientStatus === 503 || transientStatus === 504)
+    const isNetworkDrop = !error.response && error.code !== 'ECONNABORTED'
+
     if (
       reqConfig
-      && !reqConfig.__st2atRetried
+      && retryCount < 2
       && method === 'get'
-      && !isJsonPayload
-      && (transientStatus === 502 || transientStatus === 503 || transientStatus === 504)
+      && (isTransientGateway || isNetworkDrop)
     ) {
-      reqConfig.__st2atRetried = true
-      await new Promise((resolve) => window.setTimeout(resolve, 400))
+      reqConfig.__st2atRetryCount = retryCount + 1
+      await new Promise((resolve) => window.setTimeout(resolve, retryCount === 0 ? 300 : 800))
       return apiClient.request(reqConfig)
     }
+
     const status = error.response?.status
     const requestUrl = String(error.config?.url || '')
     const isAuthProbe = requestUrl.includes('/auth/status')

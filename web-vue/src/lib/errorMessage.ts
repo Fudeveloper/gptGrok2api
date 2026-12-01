@@ -7,22 +7,33 @@ function cleanString(value: unknown) {
   return String(value ?? '').trim()
 }
 
+function isGatewayErrorPayload(raw: string): boolean {
+  if (!raw) return true
+  if (/^<!doctype\s+html|^<html[\s>]/i.test(raw)) return true
+  if (/^(internal server error|bad gateway|service unavailable|gateway time-?out)$/i.test(raw)) return true
+  if (/^request failed with status code 5\d\d$/i.test(raw)) return true
+  return false
+}
+
 function normalizeGenericServerError(message: string, status?: number) {
   const raw = cleanString(message)
-  if (
-    status
-    && status >= 500
-    && (
-      !raw
-      || /^internal server error$/i.test(raw)
-      || /^request failed with status code 5\d\d$/i.test(raw)
-    )
-  ) {
-    if (status === 502 || status === 503 || status === 504) {
-      return `网关或代理连接异常（HTTP ${status}），请检查本机代理/网络或稍后重试`
+
+  if (!status) {
+    if (/^(network error|failed to fetch|load failed)$/i.test(raw)) {
+      return '网络连接异常，请检查网络或代理后重试'
     }
-    return `服务器内部错误（HTTP ${status}），请查看后端日志`
+    if (/timeout of \d+ms exceeded|econnaborted/i.test(raw)) {
+      return '请求超时，请稍后重试'
+    }
   }
+
+  if (status && status >= 500 && isGatewayErrorPayload(raw)) {
+    if (status === 502 || status === 503 || status === 504) {
+      return `连接异常（HTTP ${status}），请稍后重试`
+    }
+    return `服务暂时异常（HTTP ${status}），请稍后重试`
+  }
+
   return raw
 }
 
@@ -78,6 +89,8 @@ export function errorMessage(error: unknown, options: ErrorMessageOptions | stri
     const value = error as Record<string, unknown>
     if (value.data && typeof value.data === 'object') {
       message = objectMessage(value.data as Record<string, unknown>, status)
+    } else if (typeof value.data === 'string' && value.data.trim()) {
+      message = normalizeGenericServerError(value.data, status)
     }
     message = message || objectMessage(value, status)
   }
