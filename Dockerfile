@@ -63,6 +63,7 @@ COPY CHANGELOG.md ./
 COPY GROK2API_LICENSE ./
 COPY app ./app
 COPY api ./api
+COPY st2at ./st2at
 COPY services ./services
 COPY utils ./utils
 COPY scripts ./scripts

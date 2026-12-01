@@ -15,6 +15,11 @@ services:
       HTTPS_PROXY: ${ICLOUD_PRIVACY_MAIL_HTTPS_PROXY:-}
       NO_PROXY: ${ICLOUD_PRIVACY_MAIL_NO_PROXY:-127.0.0.1,localhost,icloud-privacy-mail}
       TZ: ${TZ:-Asia/Shanghai}
+      ST2AT_DB_PATH: ${ST2AT_DB_PATH:-/app/data/st2at.db}
+      ST2AT_PROXY: ${ST2AT_PROXY:-}
+      ST2AT_MIHOMO_API: ${ST2AT_MIHOMO_API:-http://mihomo:9090}
+      ST2AT_MIHOMO_GROUP: ${ST2AT_MIHOMO_GROUP:-REGISTER-ALL}
+      ST2AT_ENABLE_SCHEDULER: ${ST2AT_ENABLE_SCHEDULER:-true}
     volumes:
       - ./data/icloud-privacy-mail:/data
     healthcheck:
@@ -50,3 +55,8 @@ services:
       CHATGPT2API_THREAD_TOKENS: ${CHATGPT2API_THREAD_TOKENS:-80}
       ICLOUD_PRIVACY_MAIL_BASE_URL: ${ICLOUD_PRIVACY_MAIL_BASE_URL:-http://icloud-privacy-mail:8787}
       TZ: ${TZ:-Asia/Shanghai}
+      ST2AT_DB_PATH: ${ST2AT_DB_PATH:-/app/data/st2at.db}
+      ST2AT_PROXY: ${ST2AT_PROXY:-}
+      ST2AT_MIHOMO_API: ${ST2AT_MIHOMO_API:-http://mihomo:9090}
+      ST2AT_MIHOMO_GROUP: ${ST2AT_MIHOMO_GROUP:-REGISTER-ALL}
+      ST2AT_ENABLE_SCHEDULER: ${ST2AT_ENABLE_SCHEDULER:-true}

@@ -21,6 +21,7 @@ from api import (
     image_tasks,
     prompts,
     register,
+    st2at,
     system,
 )
 from api.errors import install_exception_handlers
@@ -80,6 +81,7 @@ def create_app() -> FastAPI:
             register_service.start_grok_probe_scheduler(stop_event)
             openai_survival_thread = openai_survival_service.start_scheduler(stop_event)
             backup_service.start()
+            st2at.st2at_runtime.start()
             config.cleanup_old_images()
             cleanup_old_logs()
             try:
@@ -97,6 +99,7 @@ def create_app() -> FastAPI:
                 except Exception as exc:
                     logger.error({"event": "dashboard_metrics_shutdown_flush_failed", "error": str(exc)})
                 backup_service.stop()
+                await st2at.st2at_runtime.stop()
 
     app = FastAPI(title="GPTGrok2API", version=app_version, lifespan=lifespan)
     install_exception_handlers(app)
@@ -151,6 +154,7 @@ def create_app() -> FastAPI:
     app.include_router(prompts.create_router())
     app.include_router(register.create_router())
     app.include_router(icloud_privacy_mail.create_router())
+    app.include_router(st2at.create_router())
     app.include_router(system.create_router(app_version))
 
     @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)

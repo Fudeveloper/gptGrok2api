@@ -32,6 +32,12 @@ const router = createRouter({
           meta: { adminOnly: true },
         },
         {
+          path: 'st2at',
+          name: 'st2at',
+          component: () => import('@/views/St2at.vue'),
+          meta: { adminOnly: true },
+        },
+        {
           path: 'grok-runtime',
           name: 'grok-runtime',
           redirect: { name: 'accounts', query: { platform: 'grok' } },

@@ -1,0 +1,34 @@
+st2at
+Copyright (c) 2026 st2at contributors
+
+This project is an independent implementation that references the
+ST -> AT exchange behavior of team-manage-refresh:
+
+  https://github.com/loLollipop/team-manage-refresh
+  app/services/chatgpt.py
+  ChatGPTService.refresh_access_token_with_session_token()
+
+It is not a fork of that application and does not include its account
+management, database, Team operations, or administrative modules.
+
+Reference project copyright:
+
+  MIT License
+  Copyright (c) 2026 Tibbar
+
+The reference project is licensed under the MIT License. A copy of the MIT
+License is included in LICENSE.
+
+
+Password/TOTP relogin
+----------------------
+
+The optional relogin module is adapted from pay153-local:
+
+  backend/relogin_auth.py
+  backend/chatgpt_login_st.py
+  backend/registration_fingerprint.py
+
+It vendors a minimal Python-only copy of tokenrefresh 1.1.0 under
+src/st2at/_vendor/tokenrefresh. The vendored copy keeps its original module
+names and is loaded only when st2at.login is used.
