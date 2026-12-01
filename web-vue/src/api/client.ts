@@ -48,7 +48,22 @@ apiClient.interceptors.request.use(
 
 apiClient.interceptors.response.use(
   (response) => response.data,
-  (error: AxiosError) => {
+  async (error: AxiosError) => {
+    const reqConfig = error.config as (typeof error.config & { __st2atRetried?: boolean }) | undefined
+    const transientStatus = error.response?.status
+    const method = String(reqConfig?.method || 'get').toLowerCase()
+    const isJsonPayload = Boolean(error.response?.data && typeof error.response.data === 'object')
+    if (
+      reqConfig
+      && !reqConfig.__st2atRetried
+      && method === 'get'
+      && !isJsonPayload
+      && (transientStatus === 502 || transientStatus === 503 || transientStatus === 504)
+    ) {
+      reqConfig.__st2atRetried = true
+      await new Promise((resolve) => window.setTimeout(resolve, 400))
+      return apiClient.request(reqConfig)
+    }
     const status = error.response?.status
     const requestUrl = String(error.config?.url || '')
     const isAuthProbe = requestUrl.includes('/auth/status')

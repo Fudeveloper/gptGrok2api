@@ -18,6 +18,9 @@ function normalizeGenericServerError(message: string, status?: number) {
       || /^request failed with status code 5\d\d$/i.test(raw)
     )
   ) {
+    if (status === 502 || status === 503 || status === 504) {
+      return `网关或代理连接异常（HTTP ${status}），请检查本机代理/网络或稍后重试`
+    }
     return `服务器内部错误（HTTP ${status}），请查看后端日志`
   }
   return raw

@@ -78,6 +78,7 @@ class ProxyManager:
         self._switch_lock = asyncio.Lock()
         self._cooldowns: dict[str, float] = {}
         self._rr_cursor = 0
+        self._nodes_cache: tuple[float, dict[str, Any]] | None = None
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -137,11 +138,17 @@ class ProxyManager:
 
     def clear_cooldowns(self) -> None:
         self._cooldowns.clear()
+        self._nodes_cache = None
 
     def list_nodes_sync(self, assignment_counts: dict[str, int] | None = None) -> dict[str, Any]:
         counts = assignment_counts or {}
         try:
-            all_data = self._req("GET", "/proxies").get("proxies") or {}
+            now_ts = time.time()
+            if self._nodes_cache and now_ts - self._nodes_cache[0] < 5.0:
+                all_data = self._nodes_cache[1]
+            else:
+                all_data = self._req("GET", "/proxies", timeout=4.0).get("proxies") or {}
+                self._nodes_cache = (now_ts, all_data)
             group_info = all_data.get(self.group) or {}
             selected = str(group_info.get("now") or "")
             candidates = group_info.get("all") or list(all_data.keys())
@@ -223,6 +230,7 @@ class ProxyManager:
             for name, delay in data.items():
                 if isinstance(delay, (int, float)) and delay > 0:
                     self._cooldowns.pop(name, None)
+        self._nodes_cache = None
         return data if isinstance(data, dict) else {}
 
     async def test_group_delays(self) -> dict[str, Any]:
@@ -236,6 +244,7 @@ class ProxyManager:
             json_body={"name": node_name},
             timeout=5.0,
         )
+        self._nodes_cache = None
         return self.proxy_url
 
     async def activate_node(self, node_name: str) -> str:

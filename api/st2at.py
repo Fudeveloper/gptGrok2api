@@ -15,6 +15,7 @@ from api.support import require_admin
 from services.account_service import account_service
 from st2at.client import ST2ATClient
 from st2at.config import Settings
+from st2at.errors import ST2ATError
 from st2at.manager import AccountManager, parse_import_line
 from st2at.proxy_manager import ProxyManager
 from st2at.store import AccountStore
@@ -271,8 +272,11 @@ def create_router(runtime: ST2ATRuntime | None = None) -> APIRouter:
         kwargs: dict[str, Any] = {"workspace_id": payload.workspace_id}
         if payload.proxy:
             kwargs["proxy"] = payload.proxy
-        result = await client.refresh(payload.session_token, **kwargs)
-        return result.to_dict()
+        try:
+            result = await client.refresh(payload.session_token, **kwargs)
+            return result.to_dict()
+        except ST2ATError as exc:
+            raise HTTPException(status_code=exc.http_status, detail=exc.message) from exc
 
     @router.post("/v1/login")
     async def direct_login(payload: DirectLoginBody) -> dict[str, Any]:
