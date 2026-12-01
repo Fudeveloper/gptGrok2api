@@ -252,6 +252,7 @@ class ST2ATClient:
                     ),
                     claims=claims,
                     upstream_status=status,
+                    session_json=payload,
                 )
 
             detail = _safe_detail(payload)

@@ -245,6 +245,9 @@
                       <MetaChip size="xs" :tone="acc.has_credentials ? 'success' : 'muted'">
                         {{ acc.has_credentials ? '账密+2FA' : '无账密' }}
                       </MetaChip>
+                      <MetaChip size="xs" :tone="acc.has_session_json ? 'success' : 'muted'">
+                        {{ acc.has_session_json ? 'Session JSON' : '无Session' }}
+                      </MetaChip>
                       <MetaChip v-if="acc.synced_to_downstream" size="xs" tone="success">已入号池</MetaChip>
                     </div>
                     <p v-if="acc.last_error" class="max-w-xs truncate text-[11px] text-rose-500" :title="acc.last_error">
@@ -297,6 +300,7 @@
                 </td>
                 <td class="px-3 py-3">
                   <div class="flex flex-wrap justify-end gap-1">
+                    <Button size="xs" variant="outline" :disabled="!acc.has_session_json" @click="copyText(acc.session_json || '', 'Session JSON')">Session</Button>
                     <Button size="xs" variant="outline" :disabled="!acc.has_access_token" @click="copyText(acc.access_token, 'Access Token')">AT</Button>
                     <Button size="xs" variant="ghost" @click="copyAccountCreds(acc)">账密</Button>
                     <Button size="xs" variant="outline" :disabled="busyAccountId === acc.id" @click="refreshOne(acc.id)">

@@ -1508,6 +1508,7 @@ def _collect_tokens(
         "st": st,
         "cookies": cookies,
         "cookies_json": __import__("json").dumps(cookies, ensure_ascii=False),
+        "session_json": getattr(refresher, "_last_session_json", None),
     }
 
 

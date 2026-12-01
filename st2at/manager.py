@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -263,13 +264,71 @@ class AccountManager:
 
     # ── Downstream Sync (gptGrok2api / chatgpt2api) ───────────────────────
 
-    def _sync_token_sync(self, access_token: str) -> tuple[bool, str]:
+    @staticmethod
+    def build_session_json_payload(acc: dict[str, Any]) -> dict[str, Any]:
+        """Build a full gptGrok2api-compatible session_json payload for an account."""
+        payload: dict[str, Any] = {}
+        raw_sj = str(acc.get("session_json") or "").strip()
+        if raw_sj:
+            try:
+                parsed = json.loads(raw_sj)
+                if isinstance(parsed, dict):
+                    payload = dict(parsed)
+            except Exception:
+                payload = {}
+
+        access_token = str(acc.get("access_token") or "").strip()
+        session_token = str(acc.get("session_token") or "").strip()
+        claims = extract_claims(access_token) if access_token else None
+        email = str(acc.get("email") or (claims.email if claims else "") or "").strip().lower()
+        user_id = str(
+            (payload.get("user") or {}).get("id")
+            if isinstance(payload.get("user"), dict)
+            else ""
+        ) or str((claims.user_id if claims else "") or "")
+        account_id = str(acc.get("account_id") or (claims.account_id if claims else "") or "")
+        plan_type = str(acc.get("plan_type") or (claims.plan_type if claims else "") or "free")
+        expires = str(payload.get("expires") or acc.get("expires_at") or "")
+
+        if not isinstance(payload.get("user"), dict):
+            payload["user"] = {}
+        if email and not payload["user"].get("email"):
+            payload["user"]["email"] = email
+        if user_id and not payload["user"].get("id"):
+            payload["user"]["id"] = user_id
+
+        if not isinstance(payload.get("account"), dict):
+            payload["account"] = {}
+        if account_id and not payload["account"].get("id"):
+            payload["account"]["id"] = account_id
+        if plan_type and not payload["account"].get("planType"):
+            payload["account"]["planType"] = plan_type
+
+        if access_token:
+            payload["accessToken"] = access_token
+            payload["access_token"] = access_token
+        if session_token:
+            payload["sessionToken"] = session_token
+            payload["session_token"] = session_token
+        if expires:
+            payload["expires"] = expires
+        if email:
+            payload["email"] = email
+        if user_id:
+            payload["user_id"] = user_id
+
+        payload["type"] = str(payload.get("type") or plan_type or "free")
+        payload["source_type"] = "session_json"
+        return payload
+
+    def _sync_account_sync(self, acc: dict[str, Any]) -> tuple[bool, str]:
         cfg = self.store.get_settings()
+        payload = self.build_session_json_payload(acc)
         notes: list[str] = []
         any_ok = False
 
         if self._local_sync_handler is not None:
-            ok_local, msg_local = self._local_sync_handler(access_token)
+            ok_local, msg_local = self._local_sync_handler(payload)
             if ok_local:
                 any_ok = True
                 notes.append(msg_local)
@@ -286,11 +345,12 @@ class AccountManager:
                 url,
                 headers=headers,
                 json={
-                    "tokens": [access_token],
-                    "refresh": False,
+                    "accounts": [payload],
+                    "tokens": [],
+                    "refresh": True,
                     "return_items": False,
                 },
-                timeout=15.0,
+                timeout=30.0,
             )
             if not resp.ok:
                 notes.append(f"外部同步失败 HTTP {resp.status_code}")
@@ -298,7 +358,9 @@ class AccountManager:
                 data = resp.json() if resp.content else {}
                 if data.get("added") or data.get("skipped") or data.get("ok") or resp.status_code == 200:
                     any_ok = True
-                    notes.append(f"外部同步成功 (added={data.get('added', 0)}, skipped={data.get('skipped', 0)})")
+                    notes.append(
+                        f"外部同步成功 (added={data.get('added', 0)}, refreshed={data.get('refreshed', 0)})"
+                    )
                 else:
                     notes.append(str(data.get("error") or data)[:120])
 
@@ -310,10 +372,16 @@ class AccountManager:
         acc = self.store.get_account(account_id)
         if not acc:
             return {"ok": False, "error": "账号不存在"}
+        # If no full session_json yet but we have ST, do a quick ST->AT refresh first to grab authentic session_json
+        if not acc.get("session_json") and acc.get("session_token"):
+            ref = await self.refresh_account(account_id, source="refresh", allow_relogin=False)
+            if ref.get("ok"):
+                return {"ok": True, "message": "已通过 ST 获取完整 session_json 并同步入池", "account": ref.get("account")}
+            acc = self.store.get_account(account_id) or acc
         if not acc.get("access_token"):
             return {"ok": False, "error": "该账号暂无 Access Token"}
         try:
-            ok, msg = await asyncio.to_thread(self._sync_token_sync, acc["access_token"])
+            ok, msg = await asyncio.to_thread(self._sync_account_sync, acc)
             if ok:
                 self.store.update_account(account_id, {"synced_to_downstream": True})
             self.store.add_log(
@@ -432,6 +500,12 @@ class AccountManager:
                         }
                         if result.session_token:
                             update_data["session_token"] = result.session_token
+                        if result.session_json:
+                            sj = dict(result.session_json)
+                            sj.setdefault("accessToken", result.access_token)
+                            if result.session_token:
+                                sj.setdefault("sessionToken", result.session_token)
+                            update_data["session_json"] = json.dumps(sj, ensure_ascii=False)
                         if node_name:
                             update_data["assigned_node"] = node_name
                         self.store.update_account(account_id, update_data)
@@ -592,6 +666,11 @@ class AccountManager:
                     }
                     if result.session_token:
                         update_data["session_token"] = result.session_token
+                    if result.session_json:
+                        sj = dict(result.session_json)
+                        sj.setdefault("accessToken", result.access_token)
+                        sj.setdefault("sessionToken", result.session_token or acc.get("session_token") or "")
+                        update_data["session_json"] = json.dumps(sj, ensure_ascii=False)
                     if node_name:
                         update_data["assigned_node"] = node_name
                     self.store.update_account(account_id, update_data)

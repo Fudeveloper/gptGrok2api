@@ -23,6 +23,8 @@ export interface St2atAccount {
   synced_to_downstream: boolean
   has_session_token: boolean
   has_access_token: boolean
+  has_session_json: boolean
+  session_json?: string
   has_credentials: boolean
   last_login_at: string
   last_refresh_at: string

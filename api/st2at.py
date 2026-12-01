@@ -31,13 +31,47 @@ def _default_db_path() -> str:
     return str(data_dir / "st2at.db")
 
 
-def _sync_token_into_host_pool(access_token: str) -> tuple[bool, str]:
-    """Push freshly minted AT directly into gptGrok2api's in-process account pool."""
+def _sync_token_into_host_pool(payload: dict[str, Any] | str) -> tuple[bool, str]:
+    """Import full session_json into gptGrok2api pool, replace stale token for same email/user_id, and refresh quota."""
     try:
-        res = account_service.add_accounts([access_token], return_items=False)
-        added = int(res.get("added") or 0)
-        skipped = int(res.get("skipped") or 0)
-        return True, f"已直写本机号池 (added={added}, skipped={skipped})"
+        if isinstance(payload, str):
+            item = {"access_token": payload, "accessToken": payload, "source_type": "session_json", "type": "free"}
+        else:
+            item = dict(payload)
+            item["source_type"] = "session_json"
+
+        access_token = str(item.get("access_token") or item.get("accessToken") or "").strip()
+        if not access_token:
+            return False, "缺少 access_token"
+
+        email = str(item.get("email") or (item.get("user") or {}).get("email") or "").strip().lower()
+        user_id = str(item.get("user_id") or (item.get("user") or {}).get("id") or "").strip()
+
+        # Deduplicate stale tokens belonging to the same email or user_id
+        stale_tokens: list[str] = []
+        for existing in account_service.list_accounts():
+            ex_tok = str(existing.get("access_token") or "").strip()
+            if not ex_tok or ex_tok == access_token:
+                continue
+            ex_email = str(existing.get("email") or (existing.get("user") or {}).get("email") or "").strip().lower()
+            ex_uid = str(existing.get("user_id") or (existing.get("user") or {}).get("id") or "").strip()
+            if (email and ex_email == email) or (user_id and ex_uid == user_id):
+                stale_tokens.append(ex_tok)
+        replaced = 0
+        if stale_tokens:
+            del_res = account_service.delete_accounts(stale_tokens, return_items=False)
+            replaced = int(del_res.get("removed") or 0)
+
+        add_res = account_service.add_account_items([item], return_items=False)
+        ref_res = account_service.refresh_accounts([access_token], remove_invalid=False)
+        added = int(add_res.get("added") or 0)
+        refreshed = int(ref_res.get("refreshed") or 0)
+        errors = [e for e in (ref_res.get("errors") or []) if e]
+        suffix = f"，额度刷新提示: {errors[0]}" if errors else ""
+        return (
+            True,
+            f"已按 session_json 入池 (added={added}, refreshed={refreshed}, replaced={replaced}){suffix}",
+        )
     except Exception as exc:
         return False, str(exc)
 

@@ -12,6 +12,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 from pathlib import Path
 
 _VENDOR = Path(__file__).resolve().parent.parent / "_vendor"
@@ -35,6 +36,7 @@ class LoginResult:
     account_id: str | None = None
     expires_at: datetime | None = None
     error: str = ""
+    session_json: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -108,6 +110,7 @@ def login_with_password_totp(
         account_id=claims.account_id if claims else None,
         expires_at=claims.expires_at if claims else None,
         error=str(raw.get("error") or ""),
+        session_json=raw.get("session_json") if isinstance(raw.get("session_json"), dict) else None,
     )
 
 

@@ -249,6 +249,11 @@ def fetch_st_from_auth_session(
             if not isinstance(data, dict):
                 data = {}
             last_keys = list(data.keys())[:16]
+            if data and (data.get("accessToken") or data.get("user") or data.get("account")):
+                try:
+                    setattr(refresher, "_last_session_json", dict(data))
+                except Exception:
+                    pass
             json_st = _st_from_session_json(data)
             if json_st:
                 st = json_st

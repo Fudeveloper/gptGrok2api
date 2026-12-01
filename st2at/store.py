@@ -102,6 +102,7 @@ class AccountStore:
                         session_token TEXT NOT NULL DEFAULT '',
                         access_token TEXT NOT NULL DEFAULT '',
                         id_token TEXT NOT NULL DEFAULT '',
+                        session_json TEXT NOT NULL DEFAULT '',
                         account_id TEXT NOT NULL DEFAULT '',
                         plan_type TEXT NOT NULL DEFAULT '',
                         expires_at TEXT NOT NULL DEFAULT '',
@@ -141,6 +142,11 @@ class AccountStore:
                     CREATE INDEX IF NOT EXISTS idx_logs_created_at ON activity_logs(created_at DESC);
                     """
                 )
+                existing_cols = {
+                    r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()
+                }
+                if "session_json" not in existing_cols:
+                    conn.execute("ALTER TABLE accounts ADD COLUMN session_json TEXT NOT NULL DEFAULT ''")
                 env_defaults = {
                     **DEFAULT_SETTINGS,
                     "grok_api_url": os.getenv("ST2AT_GROK_API_URL", "").strip(),
@@ -203,6 +209,7 @@ class AccountStore:
         item["synced_to_downstream"] = bool(item.get("synced_to_downstream", 0))
         item["has_session_token"] = bool(item.get("session_token"))
         item["has_access_token"] = bool(item.get("access_token"))
+        item["has_session_json"] = bool(item.get("session_json"))
         item["has_credentials"] = bool(item.get("password") and item.get("totp_secret"))
 
         now = datetime.now(timezone.utc)
@@ -402,6 +409,7 @@ class AccountStore:
             "session_token",
             "access_token",
             "id_token",
+            "session_json",
             "account_id",
             "plan_type",
             "expires_at",

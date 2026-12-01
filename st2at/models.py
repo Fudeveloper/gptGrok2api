@@ -32,6 +32,7 @@ class RefreshResult:
     id_token: str | None = None
     claims: TokenClaims = field(default_factory=TokenClaims)
     upstream_status: int = 200
+    session_json: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
