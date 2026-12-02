@@ -526,7 +526,7 @@ def create_router() -> APIRouter:
         call.attach_trace_metadata(payload)
         await filter_or_log(call, prompt)
         payload["images"] = await read_image_sources(image_sources)
-        payload["mask"] = await read_image_sources(mask_sources)
+        payload["mask"] = await read_image_sources(mask_sources) if mask_sources else []
         payload["base_url"] = resolve_image_base_url(request)
         if grok_edit:
             call.summary = f"Grok {call.summary}"
