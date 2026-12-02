@@ -100,6 +100,7 @@ export interface St2atSettings {
   auto_refresh_enabled: boolean
   refresh_check_interval_sec: number
   refresh_before_expiry_min: number
+  batch_concurrency: number
   fallback_relogin: boolean
   auto_sync_grok: boolean
   grok_api_url: string
@@ -117,6 +118,8 @@ export interface St2atJob {
   done: number
   succeeded: number
   failed: number
+  concurrency?: number
+  active_emails?: string[]
   current_email: string
   started_at: string
   finished_at: string

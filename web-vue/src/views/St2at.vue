@@ -166,6 +166,9 @@
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <strong class="text-foreground">{{ jobTitle }}</strong>
+              <span v-if="activeJob.concurrency" class="ml-2 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                并发 {{ activeJob.concurrency }}
+              </span>
               <span v-if="activeJob.current_email" class="ml-2 font-mono text-muted-foreground">
                 正在处理: {{ activeJob.current_email }}
               </span>
@@ -401,14 +404,18 @@
               </div>
               <input v-model="settingsForm.fallback_relogin" type="checkbox" class="h-4 w-4 accent-emerald-600" />
             </label>
-            <div class="grid gap-3 sm:grid-cols-2">
+            <div class="grid gap-3 sm:grid-cols-3">
               <label class="block text-xs">
                 <span class="mb-1 block text-muted-foreground">巡检间隔（秒，最小 30）</span>
                 <input v-model.number="settingsForm.refresh_check_interval_sec" type="number" min="30" max="86400" class="w-full rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground" />
               </label>
               <label class="block text-xs">
-                <span class="mb-1 block text-muted-foreground">过期前提前刷新（分钟）</span>
+                <span class="mb-1 block text-muted-foreground">过期前提前刷新（分钟，约 {{ ((settingsForm.refresh_before_expiry_min || 0) / 1440).toFixed(1) }} 天）</span>
                 <input v-model.number="settingsForm.refresh_before_expiry_min" type="number" min="5" max="43200" class="w-full rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground" />
+              </label>
+              <label class="block text-xs">
+                <span class="mb-1 block text-muted-foreground">自动续期/登录并发数（1~16）</span>
+                <input v-model.number="settingsForm.batch_concurrency" type="number" min="1" max="16" class="w-full rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground" />
               </label>
             </div>
           </div>
@@ -994,7 +1001,8 @@ const savingSettings = ref(false)
 const settingsForm = reactive({
   auto_refresh_enabled: true,
   refresh_check_interval_sec: 300,
-  refresh_before_expiry_min: 360,
+  refresh_before_expiry_min: 7200,
+  batch_concurrency: 5,
   fallback_relogin: true,
   auto_sync_grok: true,
   grok_api_url: '',
@@ -1249,7 +1257,8 @@ async function loadSettings() {
   const s = await st2atApi.getSettings()
   settingsForm.auto_refresh_enabled = !!s.auto_refresh_enabled
   settingsForm.refresh_check_interval_sec = s.refresh_check_interval_sec || 300
-  settingsForm.refresh_before_expiry_min = s.refresh_before_expiry_min || 360
+  settingsForm.refresh_before_expiry_min = s.refresh_before_expiry_min || 7200
+  settingsForm.batch_concurrency = s.batch_concurrency || 5
   settingsForm.fallback_relogin = !!s.fallback_relogin
   settingsForm.auto_sync_grok = !!s.auto_sync_grok
   settingsForm.grok_api_url = s.grok_api_url || ''
@@ -1633,6 +1642,7 @@ async function saveSettings() {
       auto_refresh_enabled: settingsForm.auto_refresh_enabled,
       refresh_check_interval_sec: settingsForm.refresh_check_interval_sec,
       refresh_before_expiry_min: settingsForm.refresh_before_expiry_min,
+      batch_concurrency: settingsForm.batch_concurrency,
       fallback_relogin: settingsForm.fallback_relogin,
       auto_sync_grok: settingsForm.auto_sync_grok,
       grok_api_url: settingsForm.grok_api_url.trim(),

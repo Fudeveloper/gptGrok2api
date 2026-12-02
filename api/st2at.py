@@ -12,7 +12,10 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from api.support import require_admin
+import threading
+
 from services.account_service import account_service
+from services.config import config as host_config
 from st2at.client import ST2ATClient
 from st2at.config import Settings
 from st2at.errors import ST2ATError
@@ -31,8 +34,37 @@ def _default_db_path() -> str:
     return str(data_dir / "st2at.db")
 
 
+_host_pool_sync_lock = threading.Lock()
+
+
+def _list_host_dedicated_proxies() -> list[dict[str, str]]:
+    """Expose enabled multi-IP proxy nodes from gptGrok2api proxy_groups for lock-free concurrent ST2AT tasks."""
+    try:
+        groups = (host_config.data or {}).get("proxy_groups") or []
+    except Exception:
+        return []
+    result: list[dict[str, str]] = []
+    for grp in groups:
+        if not isinstance(grp, dict) or grp.get("enabled") is False:
+            continue
+        for node in grp.get("nodes") or []:
+            if not isinstance(node, dict) or node.get("enabled") is False:
+                continue
+            url = str(node.get("url") or "").strip()
+            if not url:
+                continue
+            name = str(node.get("name") or node.get("id") or url).strip()
+            result.append({"name": name, "url": url})
+    return result
+
+
 def _sync_token_into_host_pool(payload: dict[str, Any] | str) -> tuple[bool, str]:
     """Import full session_json into gptGrok2api pool, replace stale token for same email/user_id, and refresh quota."""
+    with _host_pool_sync_lock:
+        return _sync_token_into_host_pool_locked(payload)
+
+
+def _sync_token_into_host_pool_locked(payload: dict[str, Any] | str) -> tuple[bool, str]:
     try:
         if isinstance(payload, str):
             item = {"access_token": payload, "accessToken": payload, "source_type": "session_json", "type": "free"}
@@ -101,6 +133,7 @@ class ST2ATRuntime:
             proxy_url=settings.proxy or "http://mihomo:7890",
             group=settings.mihomo_group,
             secret=settings.mihomo_secret,
+            dedicated_proxy_provider=_list_host_dedicated_proxies,
         )
         self.backup_manager = BackupManager(
             store=self.store,
@@ -186,6 +219,7 @@ class SettingsUpdateBody(BaseModel):
     auto_refresh_enabled: bool | None = None
     refresh_check_interval_sec: int | None = Field(default=None, ge=30, le=86400)
     refresh_before_expiry_min: int | None = Field(default=None, ge=5, le=43200)
+    batch_concurrency: int | None = Field(default=None, ge=1, le=16)
     fallback_relogin: bool | None = None
     auto_sync_grok: bool | None = None
     grok_api_url: str | None = None
@@ -267,7 +301,7 @@ def create_router(runtime: ST2ATRuntime | None = None) -> APIRouter:
     async def overview() -> dict[str, Any]:
         store, mgr, proxy_mgr, bm, _ = _ready()
         cfg = store.get_settings()
-        refresh_before = int(cfg.get("refresh_before_expiry_min") or 360)
+        refresh_before = int(cfg.get("refresh_before_expiry_min") or 7200)
         accounts = store.list_accounts(refresh_before_min=refresh_before)
         counts = {
             "total": len(accounts),
@@ -338,7 +372,7 @@ def create_router(runtime: ST2ATRuntime | None = None) -> APIRouter:
     ) -> dict[str, Any]:
         store, _, _, _, _ = _ready()
         cfg = store.get_settings()
-        refresh_before = int(cfg.get("refresh_before_expiry_min") or 360)
+        refresh_before = int(cfg.get("refresh_before_expiry_min") or 7200)
         items = store.list_accounts(
             search=search,
             status=status,
@@ -583,7 +617,8 @@ def create_router(runtime: ST2ATRuntime | None = None) -> APIRouter:
         return {
             "auto_refresh_enabled": cfg.get("auto_refresh_enabled") == "true",
             "refresh_check_interval_sec": int(cfg.get("refresh_check_interval_sec") or 300),
-            "refresh_before_expiry_min": int(cfg.get("refresh_before_expiry_min") or 360),
+            "refresh_before_expiry_min": int(cfg.get("refresh_before_expiry_min") or 7200),
+            "batch_concurrency": int(cfg.get("batch_concurrency") or 5),
             "fallback_relogin": cfg.get("fallback_relogin") == "true",
             "auto_sync_grok": cfg.get("auto_sync_grok") == "true",
             "grok_api_url": cfg.get("grok_api_url") or "",

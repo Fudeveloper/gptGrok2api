@@ -34,7 +34,8 @@ def parse_iso_dt(value: str | None) -> datetime | None:
 DEFAULT_SETTINGS: dict[str, str] = {
     "auto_refresh_enabled": "true",
     "refresh_check_interval_sec": "300",
-    "refresh_before_expiry_min": "360",
+    "refresh_before_expiry_min": "7200",
+    "batch_concurrency": "5",
     "fallback_relogin": "true",
     "auto_sync_grok": "true",
     "grok_api_url": "",

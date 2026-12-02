@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
+import threading
+from typing import Any, Callable
 from urllib.parse import quote
 
 import requests
@@ -69,13 +70,18 @@ class ProxyManager:
         group: str = "REGISTER-ALL",
         secret: str = "",
         cooldown_seconds: int = 600,
+        dedicated_proxy_provider: Callable[[], list[dict[str, str]]] | None = None,
     ) -> None:
         self.controller_url = controller_url.rstrip("/")
         self.proxy_url = proxy_url.strip()
         self.group = group.strip() or "REGISTER-ALL"
         self.secret = secret.strip()
         self.cooldown_seconds = cooldown_seconds
+        self._dedicated_proxy_provider = dedicated_proxy_provider
         self._switch_lock = asyncio.Lock()
+        self._dedicated_lock = threading.Lock()
+        self._dedicated_inflight: dict[str, int] = {}
+        self._dedicated_rr = 0
         self._cooldowns: dict[str, float] = {}
         self._rr_cursor = 0
         self._nodes_cache: tuple[float, dict[str, Any]] | None = None
@@ -138,6 +144,68 @@ class ProxyManager:
 
     def clear_cooldowns(self) -> None:
         self._cooldowns.clear()
+
+    def list_dedicated_proxies(self) -> list[dict[str, str]]:
+        if self._dedicated_proxy_provider is None:
+            return []
+        try:
+            items = self._dedicated_proxy_provider() or []
+        except Exception:
+            return []
+        out: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            name = str(item.get("name") or url).strip()
+            out.append({"name": name, "url": url})
+        return out
+
+    def dedicated_count(self) -> int:
+        return len(self.list_dedicated_proxies())
+
+    def acquire_dedicated_proxy(
+        self,
+        *,
+        exclude: set[str] | None = None,
+    ) -> tuple[str, str] | None:
+        """Pick an independent proxy port (least-inflight + round-robin) for lock-free concurrent tasks."""
+        items = self.list_dedicated_proxies()
+        if not items:
+            return None
+        excluded = exclude or set()
+        with self._dedicated_lock:
+            pool = [
+                it for it in items
+                if it["name"] not in excluded and not self.is_cooling_down(it["name"])
+            ]
+            if not pool:
+                pool = [it for it in items if it["name"] not in excluded]
+            if not pool:
+                return None
+            # Rotate starting order so ties spread evenly across all dedicated ports
+            n = len(pool)
+            start = self._dedicated_rr % n
+            rotated = pool[start:] + pool[:start]
+            chosen = min(rotated, key=lambda it: self._dedicated_inflight.get(it["name"], 0))
+            self._dedicated_rr += 1
+            self._dedicated_inflight[chosen["name"]] = self._dedicated_inflight.get(chosen["name"], 0) + 1
+            return chosen["name"], chosen["url"]
+
+    def release_dedicated_proxy(self, name: str | None) -> None:
+        if not name:
+            return
+        with self._dedicated_lock:
+            cur = self._dedicated_inflight.get(name, 0)
+            if cur <= 1:
+                self._dedicated_inflight.pop(name, None)
+            else:
+                self._dedicated_inflight[name] = cur - 1
+
         self._nodes_cache = None
 
     def list_nodes_sync(self, assignment_counts: dict[str, int] | None = None) -> dict[str, Any]:

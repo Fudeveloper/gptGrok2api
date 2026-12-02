@@ -131,7 +131,9 @@ class AccountManager:
             "enabled": _as_bool(cfg.get("auto_refresh_enabled"), True),
             "running": self._scheduler_running,
             "interval_sec": _as_int(cfg.get("refresh_check_interval_sec"), 300, low=30, high=86400),
-            "refresh_before_min": _as_int(cfg.get("refresh_before_expiry_min"), 360, low=5, high=43200),
+            "refresh_before_min": _as_int(cfg.get("refresh_before_expiry_min"), 7200, low=5, high=43200),
+            "concurrency": _as_int(cfg.get("batch_concurrency"), 5, low=1, high=16),
+            "dedicated_proxies": self.proxy_manager.dedicated_count(),
             "last_scan_at": self._last_scan_at,
             "next_scan_at": self._next_scan_at,
         }
@@ -148,7 +150,8 @@ class AccountManager:
             cfg = self.store.get_settings()
             interval = _as_int(cfg.get("refresh_check_interval_sec"), 300, low=30, high=86400)
             enabled = _as_bool(cfg.get("auto_refresh_enabled"), True)
-            refresh_before = _as_int(cfg.get("refresh_before_expiry_min"), 360, low=5, high=43200)
+            refresh_before = _as_int(cfg.get("refresh_before_expiry_min"), 7200, low=5, high=43200)
+            concurrency = _as_int(cfg.get("batch_concurrency"), 5, low=1, high=16)
 
             self._last_scan_at = utc_now_iso()
             self._next_scan_at = (
@@ -162,25 +165,31 @@ class AccountManager:
                         self.store.add_log(
                             action="auto_refresh",
                             status="info",
-                            message=f"定时巡检发现 {len(due)} 个账号需要刷新/登录",
+                            message=f"定时巡检发现 {len(due)} 个账号需要刷新/登录（并发 {concurrency}）",
                         )
-                    for acc in due:
-                        if self._stop_event.is_set():
-                            break
-                        try:
-                            if acc["has_session_token"]:
-                                await self.refresh_account(acc["id"], source="auto_refresh")
-                            elif acc["has_credentials"]:
-                                await self.login_account(acc["id"], source="auto_refresh")
-                        except Exception as exc:
-                            self.store.add_log(
-                                action="auto_refresh",
-                                status="error",
-                                account_id=acc["id"],
-                                email=acc["email"],
-                                message=f"自动刷新异常: {exc}",
-                            )
-                        await asyncio.sleep(1.5)
+                        sem = asyncio.Semaphore(concurrency)
+
+                        async def _process_due(acc: dict[str, Any]) -> None:
+                            if self._stop_event.is_set():
+                                return
+                            async with sem:
+                                if self._stop_event.is_set():
+                                    return
+                                try:
+                                    if acc["has_session_token"]:
+                                        await self.refresh_account(acc["id"], source="auto_refresh")
+                                    elif acc["has_credentials"]:
+                                        await self.login_account(acc["id"], source="auto_refresh")
+                                except Exception as exc:
+                                    self.store.add_log(
+                                        action="auto_refresh",
+                                        status="error",
+                                        account_id=acc["id"],
+                                        email=acc["email"],
+                                        message=f"自动刷新异常: {exc}",
+                                    )
+
+                        await asyncio.gather(*(_process_due(acc) for acc in due))
                 except Exception as exc:
                     self.store.add_log(
                         action="auto_refresh",
@@ -435,29 +444,47 @@ class AccountManager:
                 node_name: str | None = None
                 proxy_url: str | None = None
 
+                dedicated_label: str | None = None
                 if custom_proxy:
                     proxy_url = custom_proxy
                     used_proxy_label = f"custom:{custom_proxy[:40]}"
                 else:
-                    node_name = await self.ensure_assigned_node(
-                        acc,
-                        exclude=tried_nodes,
-                        force_new=(attempt > 0),
-                    )
-                    if node_name:
-                        tried_nodes.add(node_name)
-                        used_proxy_label = node_name
-                        proxy_url = self.proxy_manager.proxy_url
+                    dedicated = self.proxy_manager.acquire_dedicated_proxy(exclude=tried_nodes)
+                    if dedicated:
+                        dedicated_label, proxy_url = dedicated
+                        tried_nodes.add(dedicated_label)
+                        used_proxy_label = f"pool:{dedicated_label}"
                     else:
-                        proxy_url = self.client.proxy or self.proxy_manager.proxy_url or None
-                        used_proxy_label = proxy_url or "direct"
+                        node_name = await self.ensure_assigned_node(
+                            acc,
+                            exclude=tried_nodes,
+                            force_new=(attempt > 0),
+                        )
+                        if node_name:
+                            tried_nodes.add(node_name)
+                            used_proxy_label = node_name
+                            proxy_url = self.proxy_manager.proxy_url
+                        else:
+                            proxy_url = self.client.proxy or self.proxy_manager.proxy_url or None
+                            used_proxy_label = proxy_url or "direct"
 
                 try:
-                    if node_name:
-                        async with self.proxy_manager.switch_lock:
-                            await asyncio.to_thread(
-                                self.proxy_manager.activate_node_sync, node_name
-                            )
+                    try:
+                        if node_name:
+                            async with self.proxy_manager.switch_lock:
+                                await asyncio.to_thread(
+                                    self.proxy_manager.activate_node_sync, node_name
+                                )
+                                result = await asyncio.to_thread(
+                                    login_with_password_totp,
+                                    acc["email"],
+                                    password=acc["password"],
+                                    totp_secret=acc["totp_secret"],
+                                    proxy=proxy_url,
+                                    region=acc.get("proxy_region") or "JP",
+                                    workspace_id=acc.get("workspace_id") or "",
+                                )
+                        else:
                             result = await asyncio.to_thread(
                                 login_with_password_totp,
                                 acc["email"],
@@ -467,20 +494,15 @@ class AccountManager:
                                 region=acc.get("proxy_region") or "JP",
                                 workspace_id=acc.get("workspace_id") or "",
                             )
-                    else:
-                        result = await asyncio.to_thread(
-                            login_with_password_totp,
-                            acc["email"],
-                            password=acc["password"],
-                            totp_secret=acc["totp_secret"],
-                            proxy=proxy_url,
-                            region=acc.get("proxy_region") or "JP",
-                            workspace_id=acc.get("workspace_id") or "",
-                        )
+                    finally:
+                        if dedicated_label:
+                            self.proxy_manager.release_dedicated_proxy(dedicated_label)
+
+                    active_node_key = dedicated_label or node_name
 
                     if result.ok and result.access_token:
-                        if node_name:
-                            self.proxy_manager.mark_success(node_name)
+                        if active_node_key:
+                            self.proxy_manager.mark_success(active_node_key)
                         claims = extract_claims(result.access_token)
                         now = utc_now_iso()
                         exp_iso = (
@@ -537,12 +559,12 @@ class AccountManager:
                     lower_err = last_error.lower()
                     if any(k in lower_err for k in ("invalid", "password", "totp", "wrong", "incorrect")):
                         break
-                    if node_name:
-                        self.proxy_manager.mark_failed(node_name)
+                    if active_node_key:
+                        self.proxy_manager.mark_failed(active_node_key)
                 except Exception as exc:
                     last_error = f"{type(exc).__name__}: {exc}"
-                    if node_name:
-                        self.proxy_manager.mark_failed(node_name)
+                    if dedicated_label or node_name:
+                        self.proxy_manager.mark_failed(dedicated_label or node_name)
 
             self.store.update_account(
                 account_id,
@@ -608,45 +630,57 @@ class AccountManager:
                 node_name: str | None = None
                 proxy_url: str | None = None
 
+                dedicated_label: str | None = None
                 if custom_proxy:
                     proxy_url = custom_proxy
                     used_proxy_label = f"custom:{custom_proxy[:40]}"
                 else:
-                    node_name = await self.ensure_assigned_node(
-                        acc,
-                        exclude=tried_nodes,
-                        force_new=(attempt > 0),
-                    )
-                    if node_name:
-                        tried_nodes.add(node_name)
-                        used_proxy_label = node_name
-                        proxy_url = self.proxy_manager.proxy_url
+                    dedicated = self.proxy_manager.acquire_dedicated_proxy(exclude=tried_nodes)
+                    if dedicated:
+                        dedicated_label, proxy_url = dedicated
+                        tried_nodes.add(dedicated_label)
+                        used_proxy_label = f"pool:{dedicated_label}"
                     else:
-                        proxy_url = self.client.proxy or self.proxy_manager.proxy_url or None
-                        used_proxy_label = proxy_url or "direct"
+                        node_name = await self.ensure_assigned_node(
+                            acc,
+                            exclude=tried_nodes,
+                            force_new=(attempt > 0),
+                        )
+                        if node_name:
+                            tried_nodes.add(node_name)
+                            used_proxy_label = node_name
+                            proxy_url = self.proxy_manager.proxy_url
+                        else:
+                            proxy_url = self.client.proxy or self.proxy_manager.proxy_url or None
+                            used_proxy_label = proxy_url or "direct"
 
                 try:
-                    if node_name:
-                        async with self.proxy_manager.switch_lock:
-                            await asyncio.to_thread(
-                                self.proxy_manager.activate_node_sync, node_name
-                            )
+                    try:
+                        if node_name:
+                            async with self.proxy_manager.switch_lock:
+                                await asyncio.to_thread(
+                                    self.proxy_manager.activate_node_sync, node_name
+                                )
+                                result = await self.client.refresh(
+                                    acc["session_token"],
+                                    workspace_id=acc.get("workspace_id") or None,
+                                    proxy=proxy_url,
+                                    proxy_region=acc.get("proxy_region") or None,
+                                )
+                        else:
                             result = await self.client.refresh(
                                 acc["session_token"],
                                 workspace_id=acc.get("workspace_id") or None,
                                 proxy=proxy_url,
                                 proxy_region=acc.get("proxy_region") or None,
                             )
-                    else:
-                        result = await self.client.refresh(
-                            acc["session_token"],
-                            workspace_id=acc.get("workspace_id") or None,
-                            proxy=proxy_url,
-                            proxy_region=acc.get("proxy_region") or None,
-                        )
+                    finally:
+                        if dedicated_label:
+                            self.proxy_manager.release_dedicated_proxy(dedicated_label)
 
-                    if node_name:
-                        self.proxy_manager.mark_success(node_name)
+                    active_node_key = dedicated_label or node_name
+                    if active_node_key:
+                        self.proxy_manager.mark_success(active_node_key)
 
                     now = utc_now_iso()
                     exp_iso = (
@@ -707,18 +741,18 @@ class AccountManager:
                     if "401" in exc.message:
                         need_relogin = True
                         break
-                    if node_name:
-                        self.proxy_manager.mark_failed(node_name)
+                    if dedicated_label or node_name:
+                        self.proxy_manager.mark_failed(dedicated_label or node_name)
                     if attempt == attempts - 1:
                         need_relogin = True
                 except (RateLimitedError, ST2ATError) as exc:
                     last_error = exc.message
-                    if node_name:
-                        self.proxy_manager.mark_failed(node_name)
+                    if dedicated_label or node_name:
+                        self.proxy_manager.mark_failed(dedicated_label or node_name)
                 except Exception as exc:
                     last_error = f"{type(exc).__name__}: {exc}"
-                    if node_name:
-                        self.proxy_manager.mark_failed(node_name)
+                    if dedicated_label or node_name:
+                        self.proxy_manager.mark_failed(dedicated_label or node_name)
 
             if not (need_relogin and should_relogin and acc.get("has_credentials")):
                 self.store.update_account(
@@ -754,15 +788,19 @@ class AccountManager:
     # ── Batch Background Jobs ─────────────────────────────────────────────
 
     def create_batch_job(self, kind: str, account_ids: list[int]) -> dict[str, Any]:
+        cfg = self.store.get_settings()
+        concurrency = _as_int(cfg.get("batch_concurrency"), 5, low=1, high=16)
         job_id = secrets.token_hex(6)
         job = {
             "id": job_id,
             "kind": kind,
             "status": "running",
+            "concurrency": concurrency,
             "total": len(account_ids),
             "done": 0,
             "succeeded": 0,
             "failed": 0,
+            "active_emails": [],
             "current_email": "",
             "results": [],
             "started_at": utc_now_iso(),
@@ -774,53 +812,75 @@ class AccountManager:
             oldest = next(iter(self._jobs))
             self._jobs.pop(oldest, None)
 
-        asyncio.create_task(self._run_batch_job(job_id, kind, account_ids))
+        asyncio.create_task(self._run_batch_job(job_id, kind, account_ids, concurrency))
         return job
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         return self._jobs.get(job_id)
 
     async def _run_batch_job(
-        self, job_id: str, kind: str, account_ids: list[int]
+        self, job_id: str, kind: str, account_ids: list[int], concurrency: int = 5
     ) -> None:
         job = self._jobs[job_id]
-        for aid in account_ids:
+        sem = asyncio.Semaphore(max(1, concurrency))
+        active: list[str] = []
+
+        def _sync_current_label() -> None:
+            job["active_emails"] = list(active)
+            if not active:
+                job["current_email"] = ""
+            elif len(active) == 1:
+                job["current_email"] = active[0]
+            else:
+                job["current_email"] = f"{active[0]} 等 {len(active)} 个并行中"
+
+        async def _worker(aid: int) -> None:
             acc = self.store.get_account(aid)
             if not acc:
                 job["done"] += 1
-                continue
-            job["current_email"] = acc["email"]
-            try:
-                if kind == "login":
-                    res = await self.login_account(aid, source="batch_login")
-                else:
-                    res = await self.refresh_account(aid, source="batch_refresh")
-                ok = bool(res.get("ok"))
-                if ok:
-                    job["succeeded"] += 1
-                else:
+                return
+            email = acc["email"]
+            async with sem:
+                active.append(email)
+                _sync_current_label()
+                try:
+                    if kind == "login":
+                        res = await self.login_account(aid, source="batch_login")
+                    else:
+                        res = await self.refresh_account(aid, source="batch_refresh")
+                    ok = bool(res.get("ok"))
+                    if ok:
+                        job["succeeded"] += 1
+                    else:
+                        job["failed"] += 1
+                    job["results"].append(
+                        {
+                            "id": aid,
+                            "email": email,
+                            "ok": ok,
+                            "mode": res.get("mode", kind),
+                            "proxy_used": res.get("proxy_used", ""),
+                            "error": res.get("error", ""),
+                        }
+                    )
+                except Exception as exc:
                     job["failed"] += 1
-                job["results"].append(
-                    {
-                        "id": aid,
-                        "email": acc["email"],
-                        "ok": ok,
-                        "mode": res.get("mode", kind),
-                        "proxy_used": res.get("proxy_used", ""),
-                        "error": res.get("error", ""),
-                    }
-                )
-            except Exception as exc:
-                job["failed"] += 1
-                job["results"].append(
-                    {
-                        "id": aid,
-                        "email": acc["email"],
-                        "ok": False,
-                        "error": str(exc),
-                    }
-                )
-            job["done"] += 1
+                    job["results"].append(
+                        {
+                            "id": aid,
+                            "email": email,
+                            "ok": False,
+                            "error": str(exc),
+                        }
+                    )
+                finally:
+                    if email in active:
+                        active.remove(email)
+                    job["done"] += 1
+                    _sync_current_label()
+
+        await asyncio.gather(*(_worker(aid) for aid in account_ids))
+        job["active_emails"] = []
         job["current_email"] = ""
         job["status"] = "completed"
         job["finished_at"] = utc_now_iso()
