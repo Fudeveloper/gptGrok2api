@@ -371,6 +371,8 @@ def create_router(runtime: ST2ATRuntime | None = None) -> APIRouter:
         status: str = Query(default="all"),
         sort_by: str = Query(default="created_at"),
         sort_order: str = Query(default="desc"),
+        imported_from: str = Query(default=""),
+        imported_to: str = Query(default=""),
     ) -> dict[str, Any]:
         store, _, _, _, _ = _ready()
         cfg = store.get_settings()
@@ -381,6 +383,8 @@ def create_router(runtime: ST2ATRuntime | None = None) -> APIRouter:
             refresh_before_min=refresh_before,
             sort_by=sort_by,
             sort_order=sort_order,
+            imported_from=imported_from,
+            imported_to=imported_to,
         )
         return {"total": len(items), "items": items}
 

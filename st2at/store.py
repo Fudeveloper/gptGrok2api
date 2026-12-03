@@ -242,6 +242,8 @@ class AccountStore:
         refresh_before_min: int = 360,
         sort_by: str = "created_at",
         sort_order: str = "desc",
+        imported_from: str = "",
+        imported_to: str = "",
     ) -> list[dict[str, Any]]:
         sort_col_map = {
             "created_at": "created_at",
@@ -278,6 +280,34 @@ class AccountStore:
             ]
         if status and status != "all":
             items = [a for a in items if a["computed_status"] == status]
+
+        from_raw = (imported_from or "").strip()
+        to_raw = (imported_to or "").strip()
+        from_dt: datetime | None = None
+        to_dt: datetime | None = None
+        if from_raw:
+            if len(from_raw) == 10 and from_raw[4] == "-" and from_raw[7] == "-":
+                from_dt = parse_iso_dt(f"{from_raw}T00:00:00+00:00")
+            else:
+                from_dt = parse_iso_dt(from_raw)
+        if to_raw:
+            if len(to_raw) == 10 and to_raw[4] == "-" and to_raw[7] == "-":
+                to_dt = parse_iso_dt(f"{to_raw}T23:59:59.999999+00:00")
+            else:
+                to_dt = parse_iso_dt(to_raw)
+
+        if from_dt is not None or to_dt is not None:
+            filtered: list[dict[str, Any]] = []
+            for a in items:
+                cdt = parse_iso_dt(a.get("created_at"))
+                if cdt is None:
+                    continue
+                if from_dt is not None and cdt < from_dt:
+                    continue
+                if to_dt is not None and cdt > to_dt:
+                    continue
+                filtered.append(a)
+            items = filtered
         return items
 
     def get_account(

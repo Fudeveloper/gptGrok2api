@@ -189,8 +189,16 @@ export interface BackupManifest {
 export const st2atApi = {
   getOverview: () => apiClient.get<never, St2atOverview>('/api/st2at/overview'),
 
-  listAccounts: (params: { search?: string; status?: string; sort_by?: string; sort_order?: 'desc' | 'asc' } = {}) =>
-    apiClient.get<never, { total: number; items: St2atAccount[] }>('/api/st2at/accounts', { params }),
+  listAccounts: (
+    params: {
+      search?: string
+      status?: string
+      sort_by?: string
+      sort_order?: 'desc' | 'asc'
+      imported_from?: string
+      imported_to?: string
+    } = {},
+  ) => apiClient.get<never, { total: number; items: St2atAccount[] }>('/api/st2at/accounts', { params }),
 
   importAccounts: (payload: {
     text: string

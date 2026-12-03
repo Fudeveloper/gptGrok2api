@@ -143,6 +143,55 @@
           </div>
         </div>
 
+        <!-- Import Time Filter Bar -->
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/20 px-3 py-2 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-muted-foreground">导入时间：</span>
+            <div class="flex flex-wrap gap-1">
+              <button
+                v-for="p in importDatePresets"
+                :key="p.value"
+                type="button"
+                class="rounded-full border px-2.5 py-0.5 text-xs transition-colors"
+                :class="importPreset === p.value
+                  ? 'border-foreground bg-foreground text-background font-medium'
+                  : 'border-border bg-background text-muted-foreground hover:text-foreground'"
+                @click="setImportPreset(p.value)"
+              >
+                {{ p.label }}
+              </button>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <input
+                v-model="importDateFrom"
+                type="date"
+                aria-label="导入开始日期"
+                class="rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground outline-none focus:border-foreground/50"
+                @change="onCustomDateChange"
+              />
+              <span class="text-muted-foreground">至</span>
+              <input
+                v-model="importDateTo"
+                type="date"
+                aria-label="导入结束日期"
+                class="rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground outline-none focus:border-foreground/50"
+                @change="onCustomDateChange"
+              />
+              <button
+                v-if="importPreset !== 'all' || importDateFrom || importDateTo"
+                type="button"
+                class="rounded-md px-1.5 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                @click="clearImportDateFilter"
+              >
+                清空
+              </button>
+            </div>
+          </div>
+          <span class="text-[11px] text-muted-foreground">
+            当前显示 <strong class="text-foreground">{{ accounts.length }}</strong> 条
+          </span>
+        </div>
+
         <!-- Selection Bulk Bar -->
         <div
           v-if="selectedIds.length > 0"
@@ -1001,6 +1050,9 @@ const accounts = ref<St2atAccount[]>([])
 const searchText = ref('')
 const statusFilter = ref('all')
 const sortOrder = ref<'desc' | 'asc'>('desc')
+const importPreset = ref<'all' | 'today' | '24h' | '3d' | '7d' | 'custom'>('all')
+const importDateFrom = ref('')
+const importDateTo = ref('')
 const selectedIds = ref<number[]>([])
 const busyAccountId = ref<number | null>(null)
 const importingPool = ref(false)
@@ -1151,6 +1203,14 @@ const statusFilterOptions = [
   { label: '异常', value: 'error' },
 ]
 
+const importDatePresets: Array<{ label: string; value: 'all' | 'today' | '24h' | '3d' | '7d' }> = [
+  { label: '全部', value: 'all' },
+  { label: '今天', value: 'today' },
+  { label: '近24小时', value: '24h' },
+  { label: '近3天', value: '3d' },
+  { label: '近7天', value: '7d' },
+]
+
 const tabOptions = computed(() => [
   { label: `账号库 (${overview.value?.accounts.total ?? 0})`, value: 'accounts' },
   { label: `Mihomo 代理池 (${overview.value?.proxies.total ?? 0})`, value: 'proxies' },
@@ -1225,6 +1285,76 @@ function toggleImportSort() {
   void loadAccounts()
 }
 
+function formatLocalDateInput(d: Date) {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function buildImportDateParams(): { imported_from?: string; imported_to?: string } {
+  const now = new Date()
+  if (importPreset.value === '24h') {
+    return { imported_from: new Date(now.getTime() - 24 * 3600 * 1000).toISOString() }
+  }
+  if (importPreset.value === 'today') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0)
+    return { imported_from: start.toISOString() }
+  }
+  if (importPreset.value === '3d') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2, 0, 0, 0, 0)
+    return { imported_from: start.toISOString() }
+  }
+  if (importPreset.value === '7d') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6, 0, 0, 0, 0)
+    return { imported_from: start.toISOString() }
+  }
+  const params: { imported_from?: string; imported_to?: string } = {}
+  if (importDateFrom.value) {
+    const [y, m, d] = importDateFrom.value.split('-').map(Number)
+    if (y && m && d) params.imported_from = new Date(y, m - 1, d, 0, 0, 0, 0).toISOString()
+  }
+  if (importDateTo.value) {
+    const [y, m, d] = importDateTo.value.split('-').map(Number)
+    if (y && m && d) params.imported_to = new Date(y, m - 1, d, 23, 59, 59, 999).toISOString()
+  }
+  return params
+}
+
+function setImportPreset(val: 'all' | 'today' | '24h' | '3d' | '7d') {
+  importPreset.value = val
+  const now = new Date()
+  if (val === 'all' || val === '24h') {
+    importDateFrom.value = ''
+    importDateTo.value = ''
+  } else if (val === 'today') {
+    const today = formatLocalDateInput(now)
+    importDateFrom.value = today
+    importDateTo.value = today
+  } else if (val === '3d') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2)
+    importDateFrom.value = formatLocalDateInput(start)
+    importDateTo.value = formatLocalDateInput(now)
+  } else if (val === '7d') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6)
+    importDateFrom.value = formatLocalDateInput(start)
+    importDateTo.value = formatLocalDateInput(now)
+  }
+  void loadAccounts()
+}
+
+function onCustomDateChange() {
+  importPreset.value = importDateFrom.value || importDateTo.value ? 'custom' : 'all'
+  void loadAccounts()
+}
+
+function clearImportDateFilter() {
+  importPreset.value = 'all'
+  importDateFrom.value = ''
+  importDateTo.value = ''
+  void loadAccounts()
+}
+
 function formatRemaining(sec: number | null) {
   if (sec === null || sec === undefined) return '无有效期'
   if (sec <= 0) return '已过期'
@@ -1293,13 +1423,17 @@ async function loadOverview() {
 }
 
 async function loadAccounts() {
+  const dateParams = buildImportDateParams()
   const res = await st2atApi.listAccounts({
     search: searchText.value.trim(),
     status: statusFilter.value,
     sort_by: 'created_at',
     sort_order: sortOrder.value,
+    ...dateParams,
   })
   accounts.value = res.items || []
+  const visibleIds = new Set(accounts.value.map(a => a.id))
+  selectedIds.value = selectedIds.value.filter(id => visibleIds.has(id))
 }
 
 async function loadProxies(showMsg = false) {

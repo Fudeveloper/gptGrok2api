@@ -93,5 +93,17 @@ class ST2ATIntegratedApiTest(unittest.TestCase):
         emails_asc = [x["email"] for x in resp_asc.json()["items"]]
         self.assertEqual(emails_asc, ["oldest@example.com", "middle@example.com", "newest@example.com"])
 
+        # Filter by imported_from / imported_to (full ISO & date-only)
+        resp_mid = self.client.get(
+            "/api/st2at/accounts",
+            params={"imported_from": "2026-12-02T00:00:00+00:00", "imported_to": "2026-12-02T23:59:59+00:00"},
+        )
+        self.assertEqual(resp_mid.status_code, 200)
+        self.assertEqual([x["email"] for x in resp_mid.json()["items"]], ["middle@example.com"])
+
+        resp_since = self.client.get("/api/st2at/accounts", params={"imported_from": "2026-12-02"})
+        self.assertEqual(resp_since.status_code, 200)
+        self.assertEqual([x["email"] for x in resp_since.json()["items"]], ["newest@example.com", "middle@example.com"])
+
 if __name__ == "__main__":
     unittest.main()
