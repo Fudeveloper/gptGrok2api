@@ -122,6 +122,7 @@ class AccountStore:
 
                     CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts(status);
                     CREATE INDEX IF NOT EXISTS idx_accounts_assigned_node ON accounts(assigned_node);
+                    CREATE INDEX IF NOT EXISTS idx_accounts_created_at ON accounts(created_at DESC);
                     CREATE INDEX IF NOT EXISTS idx_accounts_expires_at ON accounts(expires_at);
 
                     CREATE TABLE IF NOT EXISTS settings (
@@ -239,12 +240,26 @@ class AccountStore:
         search: str = "",
         status: str = "all",
         refresh_before_min: int = 360,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
     ) -> list[dict[str, Any]]:
+        sort_col_map = {
+            "created_at": "created_at",
+            "updated_at": "updated_at",
+            "expires_at": "expires_at",
+            "last_refresh_at": "last_refresh_at",
+            "email": "email",
+            "id": "id",
+        }
+        sort_col = sort_col_map.get((sort_by or "created_at").strip().lower(), "created_at")
+        direction = "ASC" if (sort_order or "desc").strip().lower() == "asc" else "DESC"
+        order_sql = f"{sort_col} {direction}, id {direction}" if sort_col != "id" else f"id {direction}"
+
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    "SELECT * FROM accounts ORDER BY id DESC"
+                    f"SELECT * FROM accounts ORDER BY {order_sql}"
                 ).fetchall()
             finally:
                 self._close(conn)

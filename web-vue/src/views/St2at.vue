@@ -209,6 +209,17 @@
                 </th>
                 <th class="px-3 py-2.5 font-medium">账号信息</th>
                 <th class="px-3 py-2.5 font-medium">状态 / AT 有效期</th>
+                <th class="px-3 py-2.5 font-medium whitespace-nowrap">
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 font-medium text-muted-foreground transition-colors hover:text-foreground"
+                    title="点击切换按导入时间倒序/正序排列"
+                    @click="toggleImportSort"
+                  >
+                    <span>导入时间</span>
+                    <span class="text-[11px] text-foreground">{{ sortOrder === 'desc' ? '↓' : '↑' }}</span>
+                  </button>
+                </th>
                 <th class="px-3 py-2.5 font-medium">分配代理节点</th>
                 <th class="w-20 px-3 py-2.5 text-center font-medium">自动刷新</th>
                 <th class="px-3 py-2.5 text-right font-medium">操作</th>
@@ -216,7 +227,7 @@
             </thead>
             <tbody class="divide-y divide-border">
               <tr v-if="!accounts.length">
-                <td colspan="6" class="px-4 py-12 text-center text-muted-foreground">
+                <td colspan="7" class="px-4 py-12 text-center text-muted-foreground">
                   暂无符合条件的账号，点击右上角「+ 导入账号」即可导入并自动分配代理。
                 </td>
               </tr>
@@ -270,6 +281,12 @@
                       更新: {{ formatTime(acc.last_refresh_at) }}
                     </span>
                   </div>
+                </td>
+                <td
+                  class="px-3 py-3 font-mono text-[11px] text-muted-foreground whitespace-nowrap"
+                  :title="formatFullDateTime(acc.created_at)"
+                >
+                  {{ formatDateTime(acc.created_at) }}
                 </td>
                 <td class="px-3 py-3">
                   <MetaChip v-if="acc.custom_proxy" size="xs" tone="info" :title="acc.custom_proxy">
@@ -983,6 +1000,7 @@ const overview = ref<St2atOverview | null>(null)
 const accounts = ref<St2atAccount[]>([])
 const searchText = ref('')
 const statusFilter = ref('all')
+const sortOrder = ref<'desc' | 'asc'>('desc')
 const selectedIds = ref<number[]>([])
 const busyAccountId = ref<number | null>(null)
 const importingPool = ref(false)
@@ -1169,6 +1187,44 @@ function formatTime(iso?: string | null) {
   return d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
+function formatDateTime(iso?: string | null) {
+  if (!iso) return '--'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d
+    .toLocaleString('zh-CN', {
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+    .replace(/\//g, '-')
+}
+
+function formatFullDateTime(iso?: string | null) {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d
+    .toLocaleString('zh-CN', {
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+    .replace(/\//g, '-')
+}
+
+function toggleImportSort() {
+  sortOrder.value = sortOrder.value === 'desc' ? 'asc' : 'desc'
+  void loadAccounts()
+}
+
 function formatRemaining(sec: number | null) {
   if (sec === null || sec === undefined) return '无有效期'
   if (sec <= 0) return '已过期'
@@ -1240,6 +1296,8 @@ async function loadAccounts() {
   const res = await st2atApi.listAccounts({
     search: searchText.value.trim(),
     status: statusFilter.value,
+    sort_by: 'created_at',
+    sort_order: sortOrder.value,
   })
   accounts.value = res.items || []
 }

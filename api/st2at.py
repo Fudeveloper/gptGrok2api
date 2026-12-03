@@ -369,6 +369,8 @@ def create_router(runtime: ST2ATRuntime | None = None) -> APIRouter:
     async def list_accounts(
         search: str = Query(default=""),
         status: str = Query(default="all"),
+        sort_by: str = Query(default="created_at"),
+        sort_order: str = Query(default="desc"),
     ) -> dict[str, Any]:
         store, _, _, _, _ = _ready()
         cfg = store.get_settings()
@@ -377,6 +379,8 @@ def create_router(runtime: ST2ATRuntime | None = None) -> APIRouter:
             search=search,
             status=status,
             refresh_before_min=refresh_before,
+            sort_by=sort_by,
+            sort_order=sort_order,
         )
         return {"total": len(items), "items": items}
 
