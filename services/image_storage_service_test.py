@@ -185,5 +185,85 @@ class S3ImageStorageTest(unittest.TestCase):
                 self.assertFalse(svc.exists(stored.rel))
 
 
+    def test_public_url_s3_prefix_and_fallback(self) -> None:
+        svc = ImageStorageService()
+        rel = "2026/12/31/demo.png"
+        base_url = "https://grokgen2026.kuaidi.ccwu.cc"
+
+        # 1) S3 (mode=s3 and mode=both) + s3_prefix + public_base_url
+        for mode in ("s3", "both"):
+            cfg = {
+                "enabled": True,
+                "provider": "s3",
+                "mode": mode,
+                "s3_prefix": "chatgpt2api/images",
+                "public_base_url": "https://cdn.example.com",
+            }
+            with patch.object(config, "get_image_storage_settings", return_value=cfg):
+                self.assertEqual(
+                    svc._public_url(rel, base_url),
+                    f"https://cdn.example.com/chatgpt2api/images/{rel}",
+                )
+
+        # 2) S3 + s3_prefix already included in public_base_url (no double prefix)
+        for pub in (
+            "https://cdn.example.com/chatgpt2api/images",
+            "https://cdn.example.com/chatgpt2api/images/",
+        ):
+            cfg = {
+                "enabled": True,
+                "provider": "s3",
+                "mode": "s3",
+                "s3_prefix": "chatgpt2api/images",
+                "public_base_url": pub,
+            }
+            with patch.object(config, "get_image_storage_settings", return_value=cfg):
+                self.assertEqual(
+                    svc._public_url(rel, base_url),
+                    f"https://cdn.example.com/chatgpt2api/images/{rel}",
+                )
+
+        # 3) S3 + empty s3_prefix + public_base_url
+        cfg_empty_prefix = {
+            "enabled": True,
+            "provider": "s3",
+            "mode": "s3",
+            "s3_prefix": "",
+            "public_base_url": "https://cdn.example.com",
+        }
+        with patch.object(config, "get_image_storage_settings", return_value=cfg_empty_prefix):
+            self.assertEqual(
+                svc._public_url(rel, base_url),
+                f"https://cdn.example.com/{rel}",
+            )
+
+        # 4) S3 + empty public_base_url -> fallback to {base_url}/images/{rel}
+        cfg_empty_pub = {
+            "enabled": True,
+            "provider": "s3",
+            "mode": "s3",
+            "s3_prefix": "chatgpt2api/images",
+            "public_base_url": "",
+        }
+        with patch.object(config, "get_image_storage_settings", return_value=cfg_empty_pub):
+            self.assertEqual(
+                svc._public_url(rel, base_url),
+                f"{base_url}/images/{rel}",
+            )
+
+        # Guard: WebDAV ignores s3_prefix
+        cfg_webdav = {
+            "enabled": True,
+            "provider": "webdav",
+            "mode": "webdav",
+            "s3_prefix": "chatgpt2api/images",
+            "public_base_url": "https://cdn.example.com",
+        }
+        with patch.object(config, "get_image_storage_settings", return_value=cfg_webdav):
+            self.assertEqual(
+                svc._public_url(rel, base_url),
+                f"https://cdn.example.com/{rel}",
+            )
+
 if __name__ == "__main__":
     unittest.main()

@@ -363,10 +363,19 @@ class ImageStorageService:
 
     def _public_url(self, rel: str, base_url: str | None = None) -> str:
         settings = self.settings()
-        public_base_url = _clean(settings.get("public_base_url"))
-        if public_base_url:
-            return f"{public_base_url.rstrip('/')}/{_safe_relative_path(rel)}"
-        return f"{(base_url or config.base_url).rstrip('/')}/images/{_safe_relative_path(rel)}"
+        safe_rel = _safe_relative_path(rel).lstrip("/")
+        pub = _clean(settings.get("public_base_url")).rstrip("/")
+        if pub:
+            enabled = bool(settings.get("enabled"))
+            prov = _clean(settings.get("provider")).lower()
+            mode = _clean(settings.get("mode")).lower()
+            prefix = _clean(settings.get("s3_prefix")).strip("/")
+            if enabled and prov == "s3" and mode in {"s3", "both"} and prefix:
+                if pub.endswith(f"/{prefix}"):
+                    return f"{pub}/{safe_rel}"
+                return f"{pub}/{prefix}/{safe_rel}"
+            return f"{pub}/{safe_rel}"
+        return f"{(base_url or config.base_url).rstrip('/')}/images/{safe_rel}"
 
     def make_relative_path(self, image_data: bytes) -> str:
         file_hash = hashlib.md5(image_data).hexdigest()
