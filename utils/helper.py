@@ -507,18 +507,49 @@ def _decode_message_image_url(value: object) -> tuple[bytes, str] | None:
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
 
+    browser_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    direct_kwargs = {}
+    if proxy_settings.should_skip_ssl_verify():
+        direct_kwargs["verify"] = False
+    last_exc = None
+    response = None
     try:
         response = requests.get(
             source,
-            headers={"Accept": "image/*,*/*;q=0.8", "User-Agent": "chatgpt2api vision fetcher"},
+            headers=browser_headers,
             timeout=REMOTE_IMAGE_TIMEOUT_SECONDS,
             allow_redirects=True,
-            **proxy_settings.build_session_kwargs(),
+            **direct_kwargs,
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail={"error": f"image_url fetch failed: {exc}"}) from exc
-    if not 200 <= response.status_code < 300:
-        raise HTTPException(status_code=400, detail={"error": f"image_url fetch failed: HTTP {response.status_code}"})
+        last_exc = exc
+    if response is None or not 200 <= response.status_code < 300:
+        proxy_kwargs = proxy_settings.build_session_kwargs()
+        if proxy_kwargs.get("proxy") or proxy_kwargs.get("proxies"):
+            try:
+                response = requests.get(
+                    source,
+                    headers=browser_headers,
+                    timeout=REMOTE_IMAGE_TIMEOUT_SECONDS,
+                    allow_redirects=True,
+                    **proxy_kwargs,
+                )
+                last_exc = None
+            except Exception as exc:
+                last_exc = exc
+                response = None
+    if last_exc is not None:
+        raise HTTPException(status_code=400, detail={"error": f"image_url fetch failed: {last_exc}"}) from last_exc
+    if response is None or not 200 <= response.status_code < 300:
+        status = response.status_code if response is not None else "unknown"
+        raise HTTPException(status_code=400, detail={"error": f"image_url fetch failed: HTTP {status}"})
     content_length = str(response.headers.get("content-length") or "").strip()
     if content_length.isdigit() and int(content_length) > MAX_JSON_IMAGE_BYTES:
         raise HTTPException(status_code=400, detail={"error": "image_url exceeds 10MB limit"})

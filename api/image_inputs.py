@@ -255,6 +255,58 @@ def _filename_from_url(parsed_path: str, mime_type: str) -> str:
     return _safe_filename(raw_name, mime_type, "image_url")
 
 
+BROWSER_IMAGE_FETCH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+}
+
+
+def _fetch_image_direct_then_proxy(url: str, *, timeout: float) -> requests.Response:
+    """优先直连拉取外部图片 URL，直连异常或非 2xx 且存在非 direct 代理时自动回退重试一次。"""
+    direct_kwargs: dict[str, Any] = {}
+    if proxy_settings.should_skip_ssl_verify():
+        direct_kwargs["verify"] = False
+    last_exc: Exception | None = None
+    response: requests.Response | None = None
+    try:
+        response = requests.get(
+            url,
+            headers=BROWSER_IMAGE_FETCH_HEADERS,
+            timeout=timeout,
+            allow_redirects=True,
+            **direct_kwargs,
+        )
+    except Exception as exc:
+        last_exc = exc
+
+    if response is None or not 200 <= response.status_code < 300:
+        proxy_kwargs = proxy_settings.build_session_kwargs()
+        if proxy_kwargs.get("proxy") or proxy_kwargs.get("proxies"):
+            try:
+                response = requests.get(
+                    url,
+                    headers=BROWSER_IMAGE_FETCH_HEADERS,
+                    timeout=timeout,
+                    allow_redirects=True,
+                    **proxy_kwargs,
+                )
+                last_exc = None
+            except Exception as exc:
+                last_exc = exc
+                response = None
+
+    if last_exc is not None:
+        raise HTTPException(status_code=400, detail={"error": f"image_url fetch failed: {last_exc}"}) from last_exc
+    if response is None or not 200 <= response.status_code < 300:
+        status = response.status_code if response is not None else "unknown"
+        raise HTTPException(status_code=400, detail={"error": f"image_url fetch failed: HTTP {status}"})
+    return response
+
+
 def _download_image_url(url: str) -> ImageInput:
     """下载远程图片：把 http/https 图片链接转成标准图片输入元组。"""
     source = _clean(url)
@@ -263,18 +315,7 @@ def _download_image_url(url: str) -> ImageInput:
     parsed = urlparse(source)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise HTTPException(status_code=400, detail={"error": "image_url must be an http or https URL"})
-    try:
-        response = requests.get(
-            source,
-            headers={"Accept": "image/*,*/*;q=0.8", "User-Agent": "chatgpt2api image fetcher"},
-            timeout=60,
-            allow_redirects=True,
-            **proxy_settings.build_session_kwargs(),
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail={"error": f"image_url fetch failed: {exc}"}) from exc
-    if not 200 <= response.status_code < 300:
-        raise HTTPException(status_code=400, detail={"error": f"image_url fetch failed: HTTP {response.status_code}"})
+    response = _fetch_image_direct_then_proxy(source, timeout=60)
     content_length = _clean(response.headers.get("content-length"))
     if content_length and content_length.isdigit() and int(content_length) > MAX_IMAGE_REFERENCE_BYTES:
         raise HTTPException(status_code=400, detail={"error": "image_url exceeds 50MB limit"})

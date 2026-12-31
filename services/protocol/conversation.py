@@ -544,6 +544,23 @@ def is_connection_timeout_error(message: str) -> bool:
     )
 
 
+def _is_proxy_connection_error(message: str) -> bool:
+    """检测代理连接或早期建连失败错误，用于文本流触发 fallback_proxy 降级重试。"""
+    text = str(message or "").lower()
+    return (
+        "curl: (7)" in text
+        or "curl: (56)" in text
+        or "curl: (97)" in text
+        or "connection closed abruptly" in text
+        or "connection refused" in text
+        or "failed to connect" in text
+        or (
+            "proxy" in text
+            and any(kw in text for kw in ("connect", "tunnel", "error", "refused", "closed"))
+        )
+    )
+
+
 def is_stream_transport_error(message: str) -> bool:
     """检测上游流式响应传输错误，这类错误通常来自 HTTP/2/SSE/代理长连接。"""
     text = str(message or "").lower()
@@ -1173,15 +1190,27 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
     attempted_tokens: set[str] = set()
     token = getattr(backend, "access_token", "")
     emitted = False
+    fallback_retry_pending = False
+    fallback_retry_used = False
+    pending_fallback_profile = None
     while True:
-        if token and token in attempted_tokens:
-            raise RuntimeError("no available text account")
-        if token:
-            attempted_tokens.add(token)
+        using_fallback_profile = fallback_retry_pending
+        fallback_profile = pending_fallback_profile if using_fallback_profile else None
+        fallback_retry_pending = False
+        pending_fallback_profile = None
+        if not using_fallback_profile:
+            if token and token in attempted_tokens:
+                raise RuntimeError("no available text account")
+            if token:
+                attempted_tokens.add(token)
         active_backend: OpenAIBackendAPI | None = None
+        attempt_started = time.perf_counter()
         try:
             _remember_text_account(backend, token)
-            active_backend = OpenAIBackendAPI(access_token=token)
+            if using_fallback_profile and fallback_profile is not None:
+                active_backend = OpenAIBackendAPI(access_token=token, proxy_profile=fallback_profile)
+            else:
+                active_backend = OpenAIBackendAPI(access_token=token)
             _remember_text_account(active_backend, token)
             for event in conversation_events(
                 active_backend,
@@ -1200,6 +1229,7 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
             return
         except Exception as exc:
             error_message = str(exc)
+            stream_error_ms = int((time.perf_counter() - attempt_started) * 1000)
             if token and not emitted and is_token_invalid_error(error_message):
                 refreshed_token = account_service.refresh_access_token(token, force=True, event="text_stream")
                 if refreshed_token and refreshed_token != token and refreshed_token not in attempted_tokens:
@@ -1208,6 +1238,41 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
                     account_service.handle_invalid_token(token, "text_stream", error=error_message)
                     token = account_service.get_text_access_token(attempted_tokens)
                 if token:
+                    continue
+            early_connection_failure = (
+                not emitted
+                and (
+                    is_tls_connection_error(error_message)
+                    or is_connection_timeout_error(error_message)
+                    or _is_proxy_connection_error(error_message)
+                )
+            )
+            fallback_reference = proxy_settings.get_fallback_proxy_reference()
+            if early_connection_failure and fallback_reference and not fallback_retry_used:
+                candidate_fallback = proxy_settings.get_fallback_profile(upstream=True)
+                current_profile = getattr(active_backend, "proxy_profile", None) or getattr(backend, "proxy_profile", None)
+                if candidate_fallback is not None and (
+                    current_profile is None
+                    or str(getattr(current_profile, "proxy_url", "") or "").strip()
+                    != str(getattr(candidate_fallback, "proxy_url", "") or "").strip()
+                    or str(getattr(current_profile, "egress_key", "") or "")
+                    != str(getattr(candidate_fallback, "egress_key", "") or "")
+                ):
+                    fallback_retry_used = True
+                    fallback_retry_pending = True
+                    pending_fallback_profile = candidate_fallback
+                    fallback_from_egress = _backend_egress_data(active_backend or backend)
+                    logger.warning({
+                        "event": "text_stream_fallback_retry",
+                        "model": request.model,
+                        "fallback_proxy_configured": True,
+                        "fallback_from_egress_key": fallback_from_egress.get("egress_key", ""),
+                        "fallback_from_egress_label": fallback_from_egress.get("egress_label", ""),
+                        "fallback_to_egress_key": getattr(candidate_fallback, "egress_key", ""),
+                        "fallback_to_egress_label": getattr(candidate_fallback, "egress_label", ""),
+                        "stream_error_ms": stream_error_ms,
+                        "error": error_message[:200],
+                    })
                     continue
             if token and not getattr(exc, "account_email", ""):
                 setattr(exc, "account_email", _text_account_email(token))
