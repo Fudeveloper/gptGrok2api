@@ -501,19 +501,24 @@ class ConfigStore:
     @property
     def image_poll_interval_secs(self) -> float:
         try:
-            return max(0.5, float(self.data.get("image_poll_interval_secs", 10.0)))
+            return max(0.5, float(self.data.get("image_poll_interval_secs", 2.5)))
         except (TypeError, ValueError):
-            return 10.0
+            return 2.5
 
     @property
     def image_poll_initial_wait_secs(self) -> float:
-        """Image generation upstream takes ~30s; polling immediately wastes requests
-        and trips a transient 429. Default 10s gives the conversation document time
-        to commit before the first poll."""
+        """Default initial wait before first conversation poll (SSE time is subtracted at runtime)."""
         try:
-            return max(0.0, float(self.data.get("image_poll_initial_wait_secs", 10.0)))
+            return max(0.0, float(self.data.get("image_poll_initial_wait_secs", 3.0)))
         except (TypeError, ValueError):
-            return 10.0
+            return 3.0
+
+    @property
+    def account_remote_check_ttl_secs(self) -> float:
+        try:
+            return max(0.0, float(self.data.get("account_remote_check_ttl_secs", 90.0)))
+        except (TypeError, ValueError):
+            return 90.0
 
     @property
     def image_account_concurrency(self) -> int:
@@ -665,6 +670,7 @@ class ConfigStore:
             data["image_stream_timeout_secs"] = self.image_stream_timeout_secs
             data["image_poll_interval_secs"] = self.image_poll_interval_secs
             data["image_poll_initial_wait_secs"] = self.image_poll_initial_wait_secs
+            data["account_remote_check_ttl_secs"] = self.account_remote_check_ttl_secs
             data["image_account_concurrency"] = self.image_account_concurrency
             data["image_parallel_generation"] = self.image_parallel_generation
             data["image_remove_conversation_after_result"] = self.image_remove_conversation_after_result

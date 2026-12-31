@@ -11,6 +11,7 @@ from services.protocol.conversation import (
     collect_image_outputs,
     count_text_tokens,
     encode_images,
+    normalize_output_format,
     stream_image_chunks,
     stream_image_outputs_with_pool,
 )
@@ -57,6 +58,7 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
     n = int(body.get("n") or 1)
     size = body.get("size")
     quality = str(body.get("quality") or "auto")
+    output_format = normalize_output_format(body.get("output_format"))
     response_format = str(body.get("response_format") or "b64_json")
     base_url = str(body.get("base_url") or "") or None
     progress_callback = body.get("progress_callback")
@@ -69,6 +71,7 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
         n=n,
         size=size,
         quality=quality,
+        output_format=output_format,
         response_format=response_format,
         base_url=base_url,
         images=encoded_images,

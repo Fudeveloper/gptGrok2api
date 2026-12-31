@@ -163,5 +163,66 @@ class AccountServiceSessionImportTests(unittest.TestCase):
         )
 
 
+class AccountRemoteCheckTTLTest(unittest.TestCase):
+    def _make_service(self, account: dict) -> AccountService:
+        from threading import Condition
+
+        svc = object.__new__(AccountService)
+        svc._lock = Lock()
+        svc._image_slot_condition = Condition(svc._lock)
+        svc._index = 0
+        svc._token_aliases = {}
+        svc._image_inflight = {}
+        svc._remote_check_monotonic = {}
+        svc._accounts = {account["access_token"]: dict(account)}
+        return svc
+
+    def test_fresh_account_skips_fetch_remote_info(self) -> None:
+        import time
+
+        acc = {
+            "access_token": "tok-fresh",
+            "status": "正常",
+            "type": "free",
+            "quota": 5,
+            "image_quota_unknown": False,
+        }
+        svc = self._make_service(acc)
+        svc._remote_check_monotonic["tok-fresh"] = time.monotonic()
+
+        from services.account_service import config as acc_config
+        with (
+            patch.object(type(acc_config), "account_remote_check_ttl_secs", new=property(lambda _self: 90.0)),
+            patch.object(type(acc_config), "image_account_concurrency", new=property(lambda _self: 3)),
+            patch.object(svc, "fetch_remote_info") as mock_fetch,
+        ):
+            token = svc.get_available_access_token()
+
+        self.assertEqual(token, "tok-fresh")
+        mock_fetch.assert_not_called()
+
+    def test_low_quota_unknown_or_expired_calls_fetch_remote_info(self) -> None:
+        import time
+
+        cases = [
+            ("quota_one", {"access_token": "tok-1", "status": "正常", "type": "free", "quota": 1, "image_quota_unknown": False}, 0.0),
+            ("unknown_quota", {"access_token": "tok-2", "status": "正常", "type": "free", "quota": 5, "image_quota_unknown": True}, 0.0),
+            ("expired_ttl", {"access_token": "tok-3", "status": "正常", "type": "free", "quota": 5, "image_quota_unknown": False}, 120.0),
+        ]
+        for label, acc, age_secs in cases:
+            with self.subTest(label=label):
+                svc = self._make_service(acc)
+                svc._remote_check_monotonic[acc["access_token"]] = time.monotonic() - age_secs
+                from services.account_service import config as acc_config
+                with (
+                    patch.object(type(acc_config), "account_remote_check_ttl_secs", new=property(lambda _self: 90.0)),
+                    patch.object(type(acc_config), "image_account_concurrency", new=property(lambda _self: 3)),
+                    patch.object(svc, "fetch_remote_info", return_value=acc) as mock_fetch,
+                ):
+                    token = svc.get_available_access_token()
+                self.assertEqual(token, acc["access_token"])
+                mock_fetch.assert_called_once_with(acc["access_token"], "get_available_access_token")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -61,6 +61,7 @@ SETTINGS_UPDATE_KEYS = {
     "image_stream_timeout_secs",
     "image_poll_interval_secs",
     "image_poll_initial_wait_secs",
+    "account_remote_check_ttl_secs",
     "image_account_concurrency",
     "image_parallel_generation",
     "image_remove_conversation_after_result",

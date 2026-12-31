@@ -1164,20 +1164,24 @@ class OpenAIBackendAPI:
         )
         ensure_ok(response, path)
         upload_meta = response.json()
-        response = self.session.put(
+        put_headers = {
+            "Content-Type": mime_type,
+            "x-ms-blob-type": "BlockBlob",
+            "x-ms-version": "2020-04-08",
+            "Origin": self.base_url,
+            "Referer": self.base_url + "/",
+            "User-Agent": self.user_agent,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.8",
+        }
+        response = self._direct_then_proxy_blob_request(
+            "PUT",
             upload_meta["upload_url"],
-            headers={
-                "Content-Type": mime_type,
-                "x-ms-blob-type": "BlockBlob",
-                "x-ms-version": "2020-04-08",
-                "Origin": self.base_url,
-                "Referer": self.base_url + "/",
-                "User-Agent": self.user_agent,
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "en-US,en;q=0.8",
-            },
+            context="image_upload",
+            headers=put_headers,
             data=data,
-            timeout=120,
+            direct_timeout=(10, 60),
+            proxy_timeout=120,
         )
         ensure_ok(response, "image_upload")
         path = f"/backend-api/files/{upload_meta['file_id']}/uploaded"
@@ -2774,22 +2778,16 @@ class OpenAIBackendAPI:
             timeout_secs: float = 120.0,
             initial_file_ids: list[str] | None = None,
             initial_sediment_ids: list[str] | None = None,
+            *,
+            elapsed_sse_secs: float = 0.0,
     ) -> tuple[list[str], list[str]]:
-        """Poll the conversation document until image file ids appear or budget runs out.
-
-        - Sleeps image_poll_initial_wait_secs first (default 10s, +jitter). ChatGPT
-          image generation takes ~30s; polling immediately wastes requests and trips
-          a transient 429 the upstream returns within ~200ms of the SSE stream
-          closing (the conversation document is not yet committed).
-        - Subsequent polls are image_poll_interval_secs apart (default 10s).
-        - On upstream 429 / 5xx or network errors, backs off exponentially
-          (capped at 16s, +jitter) honoring Retry-After when present.
-        - All sleeps stay within timeout_secs; on exhaustion raises ImagePollTimeoutError.
-        """
+        """Poll the conversation document until image file ids appear or budget runs out."""
         start = time.time()
         attempt = 0
         interval = float(config.image_poll_interval_secs)
         initial_wait = float(config.image_poll_initial_wait_secs)
+        elapsed_sse = max(0.0, float(elapsed_sse_secs or 0.0))
+        effective_initial_wait = max(0.5, initial_wait - elapsed_sse) if initial_wait > 0 else 0.0
         file_ids: list[str] = []
         sediment_ids: list[str] = []
         self._add_unique(file_ids, initial_file_ids or [])
@@ -2803,6 +2801,8 @@ class OpenAIBackendAPI:
             "conversation_id": conversation_id,
             "timeout_secs": timeout_secs,
             "initial_wait_secs": initial_wait,
+            "effective_initial_wait_secs": round(effective_initial_wait, 2),
+            "elapsed_sse_secs": round(elapsed_sse, 2),
             "interval_secs": interval,
             "initial_file_ids": file_ids,
             "initial_sediment_ids": sediment_ids,
@@ -2815,9 +2815,9 @@ class OpenAIBackendAPI:
             settle_for = min(config.image_settle_secs, max(0.0, _remaining()))
             if settle_for > 0:
                 time.sleep(settle_for)
-        elif initial_wait > 0:
-            jitter = random.uniform(0, min(2.0, initial_wait * 0.2))
-            sleep_for = min(initial_wait + jitter, max(0.0, _remaining()))
+        elif effective_initial_wait > 0:
+            jitter = random.uniform(0, 0.5)
+            sleep_for = min(effective_initial_wait + jitter, max(0.0, _remaining()))
             if sleep_for > 0:
                 time.sleep(sleep_for)
 
@@ -2849,37 +2849,39 @@ class OpenAIBackendAPI:
         last_assistant_text = ""
         last_text_reply = ""
         last_text_reply_actionable = False
-        while _remaining() > 0:
-            attempt += 1
-            # 在每次轮询时，检查 /backend-api/tasks/ 是否有错误（仅记录，不中断）
-            # 内容政策违规检测通过对话文本进行（在 _find_content_policy_error_in_conversation 中）
-            last_task_error = ""
-            task_count = 0
-            task_check_ok = False
+        def _check_tasks_error(curr_attempt: int) -> tuple[str, int, bool]:
+            found_err = ""
+            count = 0
+            ok = False
             try:
                 tasks = self._query_backend_tasks(conversation_id=conversation_id, timeout_secs=5.0)
-                task_count = len(tasks)
-                task_check_ok = True
+                count = len(tasks)
+                ok = True
                 for task in tasks:
                     is_error, error_msg, metadata = self.check_task_error(task)
                     if is_error and error_msg:
-                        last_task_error = error_msg
+                        found_err = error_msg
                         logger.info({
                             "event": "image_poll_task_error_not_blocking",
                             "conversation_id": conversation_id,
-                            "attempt": attempt,
+                            "attempt": curr_attempt,
                             "error_msg": error_msg,
                             "metadata": metadata,
                         })
             except Exception as exc:
-                # tasks 查询失败不影响正常轮询流程
                 logger.debug({
                     "event": "image_poll_task_check_failed",
                     "conversation_id": conversation_id,
-                    "attempt": attempt,
+                    "attempt": curr_attempt,
                     "error": diagnostic_excerpt(exc, 300),
                 })
+            return found_err, count, ok
 
+        while _remaining() > 0:
+            attempt += 1
+            last_task_error = ""
+            task_count = 0
+            task_check_ok = False
             try:
                 conversation = self._get_conversation(conversation_id)
             except UpstreamHTTPError as exc:
@@ -2902,47 +2904,10 @@ class OpenAIBackendAPI:
                     if sediment_id not in sediment_ids:
                         sediment_ids.append(sediment_id)
 
-            # 检查对话文本中是否包含内容政策违规错误
-            # 当上游拒绝生成图片时，错误消息会出现在对话文档的 assistant 消息中，
-            # 而非 /backend-api/tasks/ 的 task error 结构中。
-            # 如果在没有找到图片文件 ID 的同时检测到内容政策违规，立即中断轮询。
-            if not file_ids and not sediment_ids:
-                policy_msg = self._find_content_policy_error_in_conversation(conversation)
-                if policy_msg:
-                    logger.warning({
-                        "event": "image_poll_conversation_text_policy_violation",
-                        "conversation_id": conversation_id,
-                        "attempt": attempt,
-                        "error_msg": policy_msg[:200],
-                    })
-                    raise ImageContentPolicyError(policy_msg)
-                text_reply = self._find_image_text_reply_in_conversation(conversation)
-                if text_reply:
-                    if text_reply != last_text_reply:
-                        logger.info({
-                            "event": "image_poll_text_candidate",
-                            "conversation_id": conversation_id,
-                            "attempt": attempt,
-                            "task_count": task_count if task_check_ok else None,
-                            "text_preview": diagnostic_excerpt(text_reply, 300),
-                        })
-                    actionable_text_reply = self._find_actionable_image_text_reply_in_conversation(conversation)
-                    if actionable_text_reply:
-                        last_text_reply = actionable_text_reply
-                        last_text_reply_actionable = True
-                        exc = ImageTextReplyError(actionable_text_reply)
-                        setattr(exc, "conversation_id", conversation_id or "")
-                        setattr(exc, "upstream_error", actionable_text_reply)
-                        setattr(exc, "raw_upstream_message", actionable_text_reply)
-                        setattr(exc, "last_assistant_text", actionable_text_reply)
-                        setattr(exc, "last_conversation_snapshot", last_conversation_snapshot or {})
-                        raise exc
-
             logger.debug({"event": "image_poll_check", "conversation_id": conversation_id, "attempt": attempt,
                           "file_ids": file_ids, "sediment_ids": sediment_ids})
             if file_ids or sediment_ids:
                 if not config.image_check_before_hit_enabled:
-                    # 先check再hit 机制关闭：直接返回首次发现的 file_ids
                     logger.info({"event": "image_poll_hit_no_settle", "conversation_id": conversation_id,
                                  "file_ids": file_ids, "sediment_ids": sediment_ids})
                     return file_ids, sediment_ids
@@ -2953,7 +2918,6 @@ class OpenAIBackendAPI:
                     return file_ids, sediment_ids
                 last_hit_key = hit_key
                 if not config.image_settle_enabled:
-                    # 二次确认机制关闭：直接返回首次发现的 file_ids
                     logger.info({"event": "image_poll_hit_settle_disabled", "conversation_id": conversation_id,
                                  "file_ids": file_ids, "sediment_ids": sediment_ids})
                     return file_ids, sediment_ids
@@ -2965,11 +2929,48 @@ class OpenAIBackendAPI:
                     time.sleep(wait)
                     continue
                 return file_ids, sediment_ids
+
+            if attempt >= 2:
+                last_task_error, task_count, task_check_ok = _check_tasks_error(attempt)
+
+            policy_msg = self._find_content_policy_error_in_conversation(conversation)
+            if policy_msg:
+                logger.warning({
+                    "event": "image_poll_conversation_text_policy_violation",
+                    "conversation_id": conversation_id,
+                    "attempt": attempt,
+                    "error_msg": policy_msg[:200],
+                })
+                raise ImageContentPolicyError(policy_msg)
+            text_reply = self._find_image_text_reply_in_conversation(conversation)
+            if text_reply:
+                if text_reply != last_text_reply:
+                    logger.info({
+                        "event": "image_poll_text_candidate",
+                        "conversation_id": conversation_id,
+                        "attempt": attempt,
+                        "task_count": task_count if task_check_ok else None,
+                        "text_preview": diagnostic_excerpt(text_reply, 300),
+                    })
+                actionable_text_reply = self._find_actionable_image_text_reply_in_conversation(conversation)
+                if actionable_text_reply:
+                    last_text_reply = actionable_text_reply
+                    last_text_reply_actionable = True
+                    exc = ImageTextReplyError(actionable_text_reply)
+                    setattr(exc, "conversation_id", conversation_id or "")
+                    setattr(exc, "upstream_error", actionable_text_reply)
+                    setattr(exc, "raw_upstream_message", actionable_text_reply)
+                    setattr(exc, "last_assistant_text", actionable_text_reply)
+                    setattr(exc, "last_conversation_snapshot", last_conversation_snapshot or {})
+                    raise exc
+
             logger.debug({"event": "image_poll_wait", "conversation_id": conversation_id,
                           "elapsed_secs": round(time.time() - start, 1)})
-            wait = min(interval, max(0.0, _remaining()))
+            wait = min(interval + random.uniform(0, 0.5), max(0.0, _remaining()))
             if wait > 0:
                 time.sleep(wait)
+        if not last_task_error and attempt > 0:
+            last_task_error, _, _ = _check_tasks_error(attempt)
         logger.info({
             "event": "image_poll_timeout",
             "conversation_id": conversation_id,
@@ -3090,18 +3091,88 @@ class OpenAIBackendAPI:
 
         return is_error, error_msg, metadata
 
+    @staticmethod
+    def _canonical_image_id(raw_id: str) -> str:
+        text = str(raw_id or "").strip()
+        for prefix in ("sediment://", "file-service://"):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+        return text
+
+    def _has_proxy_session(self) -> bool:
+        profile = getattr(self, "proxy_profile", None)
+        if profile is not None and str(getattr(profile, "proxy_url", "") or "").strip():
+            return True
+        session = getattr(self, "session", None)
+        return bool(session is not None and getattr(session, "proxies", None))
+
+    def _direct_then_proxy_blob_request(
+            self,
+            method: str,
+            url: str,
+            *,
+            context: str,
+            headers: Optional[Dict[str, str]] = None,
+            data: Optional[bytes] = None,
+            direct_timeout: tuple[float, float] = (10, 60),
+            proxy_timeout: float = 120,
+    ) -> requests.Response:
+        direct_kwargs: Dict[str, Any] = {}
+        if proxy_settings.should_skip_ssl_verify():
+            direct_kwargs["verify"] = False
+        last_exc: Exception | None = None
+        response: requests.Response | None = None
+        try:
+            response = requests.request(
+                method.upper(),
+                url,
+                headers=headers,
+                data=data,
+                timeout=direct_timeout,
+                allow_redirects=True,
+                **direct_kwargs,
+            )
+        except Exception as exc:
+            last_exc = exc
+
+        if response is not None and 200 <= response.status_code < 300:
+            return response
+
+        target_host = urlparse(url).netloc
+        base_host = urlparse(getattr(self, "base_url", "") or "").netloc
+        can_fallback = self._has_proxy_session() or bool(target_host and target_host == base_host)
+        if can_fallback:
+            logger.debug({
+                "event": "image_blob_direct_fallback_proxy",
+                "context": context,
+                "method": method.upper(),
+                "status_code": response.status_code if response is not None else None,
+                "error": diagnostic_excerpt(repr(last_exc), 200) if last_exc is not None else None,
+            })
+            if method.upper() == "PUT":
+                return self.session.put(url, headers=headers, data=data, timeout=proxy_timeout)
+            return self.session.get(url, timeout=proxy_timeout)
+        if last_exc is not None:
+            raise last_exc
+        assert response is not None
+        return response
+
     def _resolve_image_urls(self, conversation_id: str, file_ids: list[str], sediment_ids: list[str]) -> list[str]:
-        """把图片结果 id 解析成可下载 URL。"""
-        urls = []
+        """把图片结果 id 解析成可下载 URL，并按规范化 ID 对 file_ids/sediment_ids 去重。"""
+        urls: list[str] = []
+        resolved_ids: set[str] = set()
         skip_patterns = {"file_upload"}
         for file_id in file_ids:
-            if file_id in skip_patterns:
+            canon_id = self._canonical_image_id(file_id)
+            if file_id in skip_patterns or canon_id in skip_patterns:
                 logger.debug({
                     "event": "image_file_id_skipped",
                     "source": "file",
                     "conversation_id": conversation_id,
                     "id": file_id,
                 })
+                continue
+            if canon_id and canon_id in resolved_ids:
                 continue
             try:
                 url = self._get_file_download_url(file_id)
@@ -3117,6 +3188,8 @@ class OpenAIBackendAPI:
             if url:
                 if url not in urls:
                     urls.append(url)
+                if canon_id:
+                    resolved_ids.add(canon_id)
             else:
                 logger.debug({
                     "event": "image_download_url_empty",
@@ -3134,6 +3207,14 @@ class OpenAIBackendAPI:
             })
             return urls
         for sediment_id in sediment_ids:
+            canon_id = self._canonical_image_id(sediment_id)
+            if canon_id and canon_id in resolved_ids:
+                logger.debug({
+                    "event": "image_sediment_id_deduped",
+                    "conversation_id": conversation_id,
+                    "id": sediment_id,
+                })
+                continue
             try:
                 url = self._get_attachment_download_url(conversation_id, sediment_id)
             except Exception as exc:
@@ -3148,6 +3229,8 @@ class OpenAIBackendAPI:
             if url:
                 if url not in urls:
                     urls.append(url)
+                if canon_id:
+                    resolved_ids.add(canon_id)
             else:
                 logger.debug({
                     "event": "image_download_url_empty",
@@ -3171,6 +3254,8 @@ class OpenAIBackendAPI:
             sediment_ids: list[str],
             poll: bool = True,
             poll_timeout_secs: float | None = None,
+            *,
+            elapsed_sse_secs: float = 0.0,
     ) -> list[str]:
         file_ids = [item for item in file_ids if item != "file_upload"]
         sediment_ids = list(sediment_ids)
@@ -3200,6 +3285,7 @@ class OpenAIBackendAPI:
                     timeout,
                     file_ids,
                     sediment_ids,
+                    elapsed_sse_secs=elapsed_sse_secs,
                 )
             except ImagePollTimeoutError as exc:
                 # 如果轮询超时且有 task error（如 moderation 拦截），抛出 ImageContentPolicyError
@@ -3232,8 +3318,16 @@ class OpenAIBackendAPI:
 
     def download_image_bytes(self, urls: list[str]) -> list[bytes]:
         images = []
+        headers = {"User-Agent": self.user_agent, "Accept": "*/*"}
         for url in urls:
-            response = self.session.get(url, timeout=120)
+            response = self._direct_then_proxy_blob_request(
+                "GET",
+                url,
+                context="image_download",
+                headers=headers,
+                direct_timeout=(10, 60),
+                proxy_timeout=120,
+            )
             ensure_ok(response, "image_download")
             if response.content not in images:
                 images.append(response.content)

@@ -265,5 +265,61 @@ class S3ImageStorageTest(unittest.TestCase):
                 f"https://cdn.example.com/{rel}",
             )
 
+    def test_service_save_jpeg_and_webp_content_type_and_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images_dir = root / "images"
+            images_dir.mkdir()
+            index_file = root / "image_index.json"
+            s3_settings = _normalize_image_storage_settings({
+                "enabled": True,
+                "provider": "s3",
+                "mode": "s3",
+                "s3_endpoint": "https://acct.r2.cloudflarestorage.com",
+                "s3_region": "auto",
+                "s3_bucket": "r2-img",
+                "s3_access_key_id": "AK",
+                "s3_secret_access_key": "SK",
+                "s3_prefix": "chatgpt2api/images",
+                "public_base_url": "https://cdn.example.com",
+            })
+            shared_fake = _FakeS3Session()
+
+            def _make_client(cfg, _prov=None):
+                c = S3ImageClient(cfg)
+                c.session = shared_fake
+                return c
+
+            svc = ImageStorageService()
+            with (
+                patch("services.image_storage_service.IMAGE_INDEX_FILE", index_file),
+                patch.object(type(config), "images_dir", new=property(lambda _self: images_dir)),
+                patch.object(config, "cleanup_old_images"),
+                patch.object(config, "get_image_storage_settings", return_value=s3_settings),
+                patch.object(svc, "_remote_client", side_effect=_make_client),
+            ):
+                jpg_stored = svc.save(b"\xff\xd8\xff\xe0fakejpg", ext=".jpg", content_type="image/jpeg")
+                self.assertTrue(jpg_stored.rel.endswith(".jpg"))
+                self.assertTrue(jpg_stored.url.endswith(".jpg"))
+                method, url, headers = shared_fake.calls[-1]
+                self.assertEqual(method, "PUT")
+                self.assertTrue(url.endswith(".jpg"))
+                self.assertEqual(headers["content-type"], "image/jpeg")
+                self.assertNotIn("content-disposition", headers)
+
+                webp_stored = svc.save(b"RIFF\x00\x00\x00\x00WEBPfake", ext=".webp", content_type="image/webp")
+                self.assertTrue(webp_stored.rel.endswith(".webp"))
+                self.assertEqual(shared_fake.calls[-1][2]["content-type"], "image/webp")
+
+                png_stored = svc.save(b"\x89PNGfakepng")
+                self.assertTrue(png_stored.rel.endswith(".png"))
+                self.assertEqual(shared_fake.calls[-1][2]["content-type"], "image/png")
+
+                from services.image_storage_service import content_type_for_image_path
+                self.assertEqual(content_type_for_image_path(jpg_stored.rel), "image/jpeg")
+                self.assertEqual(content_type_for_image_path(webp_stored.rel), "image/webp")
+                self.assertEqual(content_type_for_image_path(png_stored.rel), "image/png")
+
+
 if __name__ == "__main__":
     unittest.main()

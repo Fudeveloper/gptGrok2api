@@ -14,6 +14,7 @@ from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
+from services.protocol.conversation import normalize_output_format, parse_explicit_image_size
 from services.proxy_service import proxy_settings
 
 ImageInput = tuple[bytes, str, str]
@@ -65,12 +66,20 @@ def _payload_from_fields(fields: dict[str, Any]) -> dict[str, Any]:
     prompt = _clean(fields.get("prompt"))
     if not prompt:
         raise HTTPException(status_code=400, detail={"error": "prompt is required"})
+    raw_size = _clean(fields.get("size")) or None
+    try:
+        parsed_size = parse_explicit_image_size(raw_size)
+        output_format = normalize_output_format(fields.get("output_format"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+    size = f"{parsed_size[0]}x{parsed_size[1]}" if parsed_size is not None else raw_size
     payload = {
         "prompt": prompt,
         "model": _clean(fields.get("model"), "gpt-image-2"),
         "n": _parse_count(fields.get("n")),
-        "size": _clean(fields.get("size")) or None,
+        "size": size,
         "quality": _clean(fields.get("quality"), "auto"),
+        "output_format": output_format,
         "response_format": _clean(fields.get("response_format"), "b64_json"),
         "stream": _parse_bool(fields.get("stream")),
     }
@@ -183,7 +192,7 @@ async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], li
 
     form = await request.form()
     fields: dict[str, Any] = {}
-    for key in ("client_task_id", "prompt", "model", "n", "size", "quality", "response_format", "stream"):
+    for key in ("client_task_id", "prompt", "model", "n", "size", "quality", "output_format", "response_format", "stream"):
         value = form.get(key)
         if isinstance(value, str):
             fields[key] = value

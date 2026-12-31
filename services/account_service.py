@@ -119,6 +119,7 @@ class AccountService:
         self._image_failure_refresh_lock = Lock()
         self._image_failure_refresh_active: set[str] = set()
         self._image_failure_refresh_started_at: dict[str, float] = {}
+        self._remote_check_monotonic: dict[str, float] = {}
         self._token_aliases: dict[str, str] = {}
         self._cumulative_total = self._load_cumulative_total()
 
@@ -586,6 +587,10 @@ class AccountService:
                 old_inflight = int(self._image_inflight.pop(old_token, 0))
                 if old_inflight:
                     self._image_inflight[new_token] = int(self._image_inflight.get(new_token, 0)) + old_inflight
+                cache = self._remote_check_cache()
+                old_checked_at = cache.pop(old_token, None)
+                if old_checked_at is not None:
+                    cache[new_token] = old_checked_at
             self._accounts[new_token] = account
             self._save_accounts()
             self._image_slot_condition.notify_all()
@@ -812,6 +817,14 @@ class AccountService:
                     break
                 raise
             attempted_tokens.add(access_token)
+            cached_account = self.get_account(access_token)
+            if (
+                self._is_remote_check_fresh(access_token, cached_account)
+                and self._account_matches_plan_type(cached_account or {}, plan_type)
+                and self._account_matches_any_plan_type(cached_account or {}, plan_types)
+                and self._account_matches_source_type(cached_account or {}, source_type)
+            ):
+                return str((cached_account or {}).get("access_token") or access_token)
             try:
                 account = self.fetch_remote_info(access_token, "get_available_access_token")
             except Exception:
@@ -1313,8 +1326,10 @@ class AccountService:
         with self._lock:
             target_set = {self._resolve_access_token_locked(token) for token in target_set if token}
             removed = sum(self._accounts.pop(token, None) is not None for token in target_set)
+            cache = self._remote_check_cache()
             for token in target_set:
                 self._image_inflight.pop(token, None)
+                cache.pop(token, None)
             self._token_aliases = {
                 old: new
                 for old, new in self._token_aliases.items()
@@ -1367,6 +1382,40 @@ class AccountService:
             return dict(account)
         return None
 
+    def _remote_check_cache(self) -> dict[str, float]:
+        cache = getattr(self, "_remote_check_monotonic", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._remote_check_monotonic = cache
+        return cache
+
+    def _is_remote_check_fresh(self, access_token: str, account: dict[str, Any] | None) -> bool:
+        try:
+            ttl = float(config.account_remote_check_ttl_secs)
+        except (TypeError, ValueError):
+            ttl = 90.0
+        if ttl <= 0 or not account:
+            return False
+        if str(account.get("status") or "") != "正常":
+            return False
+        if bool(account.get("image_quota_unknown")):
+            return False
+        try:
+            quota = int(account.get("quota") or 0)
+        except (TypeError, ValueError):
+            quota = 0
+        if quota <= 1:
+            return False
+        ts = self._remote_check_cache().get(access_token)
+        if ts is not None:
+            return (time.monotonic() - ts) < ttl
+        if account.get("last_remote_check_result") == "ok" and account.get("last_remote_checked_at"):
+            checked_at = self._parse_iso_datetime(account.get("last_remote_checked_at"))
+            if checked_at is not None:
+                age = (datetime.now(timezone.utc) - checked_at).total_seconds()
+                return 0 <= age < ttl
+        return False
+
     def _record_refresh_success(self, access_token: str, event: str = "fetch_remote_info") -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
@@ -1388,6 +1437,7 @@ class AccountService:
             account = self._normalize_account(next_item)
             if account is not None:
                 self._accounts[access_token] = account
+                self._remote_check_cache()[access_token] = time.monotonic()
 
     def _record_remote_check_error(
         self,
@@ -1410,6 +1460,7 @@ class AccountService:
             account = self._normalize_account(next_item)
             if account is not None:
                 self._accounts[access_token] = account
+                self._remote_check_cache().pop(access_token, None)
                 self._save_accounts()
 
     def _record_invalid_token_seen(
@@ -1440,6 +1491,7 @@ class AccountService:
             account = self._normalize_account(next_item)
             if account is not None:
                 self._accounts[access_token] = account
+                self._remote_check_cache().pop(access_token, None)
                 self._save_accounts()
             log_service.add(
                 LOG_TYPE_ACCOUNT,
@@ -1448,17 +1500,17 @@ class AccountService:
             )
         return True
 
-    def _refresh_account_after_image_failure(self, access_token: str) -> None:
+    def _refresh_account_after_image_failure(self, access_token: str, event: str = "image_failure") -> None:
         try:
-            self.fetch_remote_info(access_token, "image_failure")
+            self.fetch_remote_info(access_token, event)
         except Exception as exc:
             log_service.add(
                 LOG_TYPE_ACCOUNT,
-                "图片失败后刷新账号失败",
-                {"token": anonymize_token(access_token), "error": str(exc)},
+                "图片后刷新账号失败",
+                {"token": anonymize_token(access_token), "event": event, "error": str(exc)},
             )
 
-    def _schedule_account_refresh_after_image_failure(self, access_token: str) -> None:
+    def _schedule_account_refresh_async(self, access_token: str, event: str = "image_failure") -> None:
         now = time.monotonic()
         with self._image_failure_refresh_lock:
             cutoff = now - self._IMAGE_FAILURE_REFRESH_COOLDOWN_SECONDS
@@ -1479,7 +1531,7 @@ class AccountService:
 
         def refresh() -> None:
             try:
-                self._refresh_account_after_image_failure(access_token)
+                self._refresh_account_after_image_failure(access_token, event=event)
             finally:
                 with self._image_failure_refresh_lock:
                     self._image_failure_refresh_active.discard(access_token)
@@ -1495,9 +1547,12 @@ class AccountService:
                 self._image_failure_refresh_active.discard(access_token)
             log_service.add(
                 LOG_TYPE_ACCOUNT,
-                "image failure refresh scheduling failed",
-                {"token": anonymize_token(access_token), "error": str(exc)},
+                "image refresh scheduling failed",
+                {"token": anonymize_token(access_token), "event": event, "error": str(exc)},
             )
+
+    def _schedule_account_refresh_after_image_failure(self, access_token: str) -> None:
+        self._schedule_account_refresh_async(access_token, event="image_failure")
 
     def mark_image_result(
         self,
@@ -1510,7 +1565,7 @@ class AccountService:
             return None
         self.release_image_slot(access_token)
         now = datetime.now(timezone.utc)
-        should_refresh_after_failure = False
+        async_refresh_event = ""
         with self._lock:
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
@@ -1533,17 +1588,20 @@ class AccountService:
                     # 如果极端竞态下限流账号仍然成功出图，说明远程额度已恢复。
                     next_item["status"] = "正常"
                     next_item["image_quota_unknown"] = True
+                if refresh_account:
+                    async_refresh_event = "image_success"
             else:
                 next_item["fail"] = int(next_item.get("fail") or 0) + 1
-                should_refresh_after_failure = refresh_account
+                if refresh_account:
+                    async_refresh_event = "image_failure"
             account = self._normalize_account(next_item)
             if account is None:
                 return None
             self._accounts[access_token] = account
             self._save_accounts()
             result = dict(account)
-        if should_refresh_after_failure:
-            self._schedule_account_refresh_after_image_failure(access_token)
+        if async_refresh_event:
+            self._schedule_account_refresh_async(access_token, event=async_refresh_event)
         return result
 
     def fetch_remote_info(

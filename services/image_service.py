@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, Response
 from PIL import Image, ImageOps
 
 from services.config import config
-from services.image_storage_service import image_storage_service
+from services.image_storage_service import content_type_for_image_path, image_storage_service
 from services.image_tags_service import load_tags, remove_tags
 from utils.log import logger
 from utils.timezone import beijing_now, parse_to_beijing_naive
@@ -65,7 +65,11 @@ def get_image_response(relative_path: str) -> FileResponse | Response:
     }
     if image_storage_service.has_local(relative_path):
         return FileResponse(_safe_image_path(relative_path), headers=headers)
-    return Response(content=image_storage_service.get_bytes(relative_path), media_type="image/png", headers=headers)
+    return Response(
+        content=image_storage_service.get_bytes(relative_path),
+        media_type=content_type_for_image_path(relative_path),
+        headers=headers,
+    )
 
 
 def _thumbnail_path(relative_path: str) -> Path:

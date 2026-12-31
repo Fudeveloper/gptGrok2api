@@ -172,5 +172,78 @@ class StreamTextDeltasFallbackTest(unittest.TestCase):
         self.assertEqual("".join(chunks), "ok")
 
 
+class ImagePostprocessTest(unittest.TestCase):
+    def _rgba_png(self, width: int, height: int) -> bytes:
+        from io import BytesIO
+        from PIL import Image
+
+        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        for x in range(width // 4, 3 * width // 4):
+            for y in range(height // 4, 3 * height // 4):
+                img.putpixel((x, y), (200, 40, 40, 255))
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_resize_900x900_jpeg_composites_alpha_on_white(self) -> None:
+        import base64
+        from io import BytesIO
+        from PIL import Image
+
+        raw = self._rgba_png(1254, 1254)
+        processed, ext, ct = conversation.postprocess_image_bytes(
+            raw,
+            size="900x900",
+            output_format="jpeg",
+        )
+        self.assertEqual(ext, ".jpg")
+        self.assertEqual(ct, "image/jpeg")
+        with Image.open(BytesIO(processed)) as decoded:
+            self.assertEqual(decoded.format, "JPEG")
+            self.assertEqual(decoded.mode, "RGB")
+            self.assertEqual(decoded.size, (900, 900))
+            r, g, b = decoded.getpixel((5, 5))
+            self.assertGreater(r, 245)
+            self.assertGreater(g, 245)
+            self.assertGreater(b, 245)
+
+        captured: dict = {}
+
+        def fake_save(image_data: bytes, base_url=None, *, ext: str = ".png", content_type: str = "image/png"):
+            captured["bytes"] = image_data
+            captured["ext"] = ext
+            captured["content_type"] = content_type
+            return SimpleNamespace(url=f"https://cdn.example.com/chatgpt2api/images/demo{ext}")
+
+        with patch.object(conversation.image_storage_service, "save", side_effect=fake_save):
+            res = conversation.format_image_result(
+                [{"b64_json": base64.b64encode(raw).decode("ascii")}],
+                "prompt",
+                "url",
+                size="900x900",
+                output_format="jpeg",
+            )
+        self.assertTrue(res["data"][0]["url"].endswith(".jpg"))
+        self.assertEqual(res["data"][0]["width"], 900)
+        self.assertEqual(res["data"][0]["height"], 900)
+        self.assertEqual(captured["ext"], ".jpg")
+        self.assertEqual(captured["content_type"], "image/jpeg")
+
+    def test_noop_png_keeps_original_bytes_untouched(self) -> None:
+        raw = self._rgba_png(128, 128)
+        out1, ext1, ct1 = conversation.postprocess_image_bytes(raw, size=None, output_format="png")
+        self.assertIs(out1, raw)
+        self.assertEqual((ext1, ct1), (".png", "image/png"))
+
+        out2, ext2, ct2 = conversation.postprocess_image_bytes(raw, size="128x128", output_format="png")
+        self.assertIs(out2, raw)
+        self.assertEqual((ext2, ct2), (".png", "image/png"))
+
+    def test_build_image_prompt_maps_custom_square_to_1024(self) -> None:
+        hint = conversation.build_image_prompt("product shot", "900x900", "auto")
+        self.assertIn("1024x1024", hint)
+        self.assertNotIn("900x900", hint)
+
+
 if __name__ == "__main__":
     unittest.main()

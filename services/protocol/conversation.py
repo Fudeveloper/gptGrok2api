@@ -7,8 +7,10 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import Any, Callable, Iterable, Iterator
 
+from PIL import Image, ImageOps
 import tiktoken
 
 from services.account_service import ImageAccountSelectionError, account_service
@@ -637,8 +639,77 @@ def encode_images(images: Iterable[tuple[bytes, str, str]]) -> list[str]:
     return [base64.b64encode(data).decode("ascii") for data, _, _ in images if data]
 
 
-def save_image_bytes(image_data: bytes, base_url: str | None = None) -> str:
-    return image_storage_service.save(image_data, base_url).url
+def normalize_output_format(value: object) -> str:
+    text = str(value or "").strip().lower()
+    if not text or text == "png":
+        return "png"
+    if text in {"jpeg", "jpg"}:
+        return "jpeg"
+    if text == "webp":
+        return "webp"
+    raise ValueError("output_format must be one of: png, jpeg, jpg, webp")
+
+
+def parse_explicit_image_size(size: object) -> tuple[int, int] | None:
+    text = str(size or "").strip()
+    if not text or text.lower() == "auto":
+        return None
+    if re.fullmatch(r"\d+\s*:\s*\d+", text):
+        return None
+    match = re.fullmatch(r"(-?\d+)\s*[xX×]\s*(-?\d+)", text)
+    if not match:
+        raise ValueError("size must be 'auto' or 'WxH' (64..4096)")
+    width, height = int(match.group(1)), int(match.group(2))
+    if not (64 <= width <= 4096 and 64 <= height <= 4096):
+        raise ValueError("size dimensions must be between 64 and 4096")
+    return width, height
+
+
+def postprocess_image_bytes(
+    image_bytes: bytes,
+    *,
+    size: str | None = None,
+    output_format: str = "png",
+) -> tuple[bytes, str, str]:
+    fmt = normalize_output_format(output_format)
+    target = parse_explicit_image_size(size)
+    if target is None and fmt == "png":
+        return image_bytes, ".png", "image/png"
+    with Image.open(BytesIO(image_bytes)) as src:
+        img = ImageOps.exif_transpose(src)
+        needs_resize = target is not None and img.size != target
+        if not needs_resize and fmt == "png":
+            return image_bytes, ".png", "image/png"
+        if needs_resize and target is not None:
+            img = ImageOps.fit(img, target, method=Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        if fmt == "jpeg":
+            if img.mode in {"RGBA", "LA"} or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            img.save(buf, format="JPEG", quality=92, subsampling=0, optimize=True)
+            return buf.getvalue(), ".jpg", "image/jpeg"
+        if fmt == "webp":
+            if img.mode not in {"RGB", "RGBA"}:
+                img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+            img.save(buf, format="WEBP", quality=92, method=4)
+            return buf.getvalue(), ".webp", "image/webp"
+        img.save(buf, format="PNG", optimize=True)
+        return buf.getvalue(), ".png", "image/png"
+
+
+def save_image_bytes(
+    image_data: bytes,
+    base_url: str | None = None,
+    *,
+    ext: str = ".png",
+    content_type: str = "image/png",
+) -> str:
+    return image_storage_service.save(image_data, base_url, ext=ext, content_type=content_type).url
 
 
 def message_text(content: Any) -> str:
@@ -705,8 +776,16 @@ def assistant_history_messages(messages: list[dict[str, Any]]) -> list[str]:
 
 def build_image_prompt(prompt: str, size: str | None, quality: str = "auto") -> str:
     hints = []
+    prompt_size = size
     if size:
-        hints.append(f"输出图片尺寸为 {size}。")
+        try:
+            explicit = parse_explicit_image_size(size)
+        except ValueError:
+            explicit = None
+        if explicit is not None and explicit[0] == explicit[1]:
+            prompt_size = "1024x1024"
+    if prompt_size:
+        hints.append(f"输出图片尺寸为 {prompt_size}。")
     if quality:
         hints.append(f"输出图片质量为 {quality}。")
     return f"{prompt.strip()}\n\n{''.join(hints)}" if hints else prompt
@@ -758,6 +837,9 @@ def format_image_result(
     base_url: str | None = None,
     created: int | None = None,
     message: str = "",
+    *,
+    size: str | None = None,
+    output_format: str = "png",
 ) -> dict[str, Any]:
     data: list[dict[str, Any]] = []
     for item in items:
@@ -766,13 +848,22 @@ def format_image_result(
             continue
         revised_prompt = str(item.get("revised_prompt") or prompt).strip() or prompt
         image_bytes = base64.b64decode(b64_json)
-        stored_url = save_image_bytes(image_bytes, base_url)
+        processed_bytes, ext, content_type = postprocess_image_bytes(
+            image_bytes,
+            size=size,
+            output_format=output_format,
+        )
+        stored_url = save_image_bytes(processed_bytes, base_url, ext=ext, content_type=content_type)
         asset: dict[str, Any] = {"revised_prompt": revised_prompt}
         if response_format == "b64_json":
-            asset["b64_json"] = b64_json
+            asset["b64_json"] = (
+                base64.b64encode(processed_bytes).decode("ascii")
+                if processed_bytes is not image_bytes
+                else b64_json
+            )
         else:
             asset["url"] = stored_url
-        dimensions = image_size_from_bytes(image_bytes)
+        dimensions = image_size_from_bytes(processed_bytes)
         if dimensions:
             asset["width"], asset["height"] = dimensions
         data.append(asset)
@@ -792,6 +883,7 @@ class ConversationRequest:
     n: int = 1
     size: str | None = None
     quality: str = "auto"
+    output_format: str = "png"
     response_format: str = "b64_json"
     base_url: str | None = None
     message_as_error: bool = False
@@ -1646,6 +1738,8 @@ def _image_result_output_from_urls(
         request.response_format,
         request.base_url,
         int(time.time()),
+        size=request.size,
+        output_format=request.output_format,
     )["data"]
     if not data:
         return None
@@ -1787,35 +1881,11 @@ def stream_image_outputs(
         raise text_exc
 
     detailed_error = ""
-    if not file_ids and not sediment_ids and conversation_id:
-        detailed_error = _get_detailed_error_from_tasks(backend, conversation_id, timeout_secs=5.0, wait_secs=1.0)
-        if detailed_error and not should_poll_for_image and not is_text_reply:
-            logger.info({
-                "event": "image_task_error_before_poll",
-                "conversation_id": conversation_id,
-                "error": detailed_error,
-            })
-            yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=detailed_error, conversation_id=conversation_id)
-            return
-        if detailed_error and _is_content_policy_image_message(detailed_error):
-            logger.info({
-                "event": "image_task_policy_error_before_poll",
-                "conversation_id": conversation_id,
-                "error": detailed_error,
-            })
-            yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=detailed_error, conversation_id=conversation_id)
-            return
-        if detailed_error:
-            logger.info({
-                "event": "image_task_error_observed_before_poll",
-                "conversation_id": conversation_id,
-                "error": detailed_error,
-            })
-
     if message and not file_ids and not sediment_ids and not should_poll_for_image and not is_text_reply:
         yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=message, conversation_id=conversation_id)
         return
 
+    elapsed_sse_secs = max(0.0, float(http_timing.get("sse_stream_ms") or 0) / 1000.0)
     image_urls = _resolve_image_urls_with_monitor(
         backend,
         request,
@@ -1823,6 +1893,7 @@ def stream_image_outputs(
         file_ids,
         sediment_ids,
         poll_timeout_secs=config.image_poll_timeout_secs,
+        elapsed_sse_secs=elapsed_sse_secs,
         index=index,
         total=total,
     )
@@ -1842,6 +1913,8 @@ def stream_image_outputs(
         yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=message, conversation_id=conversation_id)
         return
 
+    if not detailed_error and conversation_id:
+        detailed_error = _get_detailed_error_from_tasks(backend, conversation_id, timeout_secs=5.0, wait_secs=0.0)
     if detailed_error:
         yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=detailed_error, conversation_id=conversation_id)
         return
@@ -1923,6 +1996,8 @@ def stream_codex_image_outputs(
         request.response_format,
         request.base_url,
         int(time.time()),
+        size=request.size,
+        output_format=request.output_format,
     )["data"]
     if data:
         yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=data)
@@ -2206,7 +2281,7 @@ def _generate_single_image(
                     )
                 return outputs
             _cleanup_image_conversations_after_success(backend, outputs)
-            finalize_image_slot(True)
+            finalize_image_slot(True, refresh_account=True)
             if request.trace_image_perf:
                 _monitor_image_stage(
                     request,

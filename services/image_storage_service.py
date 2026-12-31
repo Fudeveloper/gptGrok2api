@@ -21,6 +21,43 @@ from utils.timezone import beijing_datetime_from_timestamp, beijing_now, beijing
 IMAGE_INDEX_FILE = DATA_DIR / "image_index.json"
 IMAGE_INDEX_LOCK = Lock()
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+_EXT_CONTENT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+_CONTENT_TYPE_EXTS = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+}
+
+
+def content_type_for_image_path(rel: str) -> str:
+    return _EXT_CONTENT_TYPES.get(Path(str(rel or "")).suffix.lower(), "image/png")
+
+
+def _resolve_image_format(image_data: bytes, ext: str = "", content_type: str = "") -> tuple[str, str]:
+    raw_ext = _clean(ext).lower()
+    raw_ct = _clean(content_type).split(";", 1)[0].strip().lower()
+    if raw_ext:
+        if not raw_ext.startswith("."):
+            raw_ext = f".{raw_ext}"
+        if raw_ext == ".jpeg":
+            raw_ext = ".jpg"
+        if raw_ext not in {".png", ".jpg", ".webp"}:
+            raw_ext = ".png"
+        return raw_ext, raw_ct if raw_ct in _CONTENT_TYPE_EXTS else _EXT_CONTENT_TYPES[raw_ext]
+    if raw_ct in _CONTENT_TYPE_EXTS:
+        mapped_ext = _CONTENT_TYPE_EXTS[raw_ct]
+        return mapped_ext, _EXT_CONTENT_TYPES[mapped_ext]
+    if image_data.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if len(image_data) >= 12 and image_data[:4] == b"RIFF" and image_data[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    return ".png", "image/png"
 
 
 class ImageStorageError(RuntimeError):
@@ -377,16 +414,25 @@ class ImageStorageService:
             return f"{pub}/{safe_rel}"
         return f"{(base_url or config.base_url).rstrip('/')}/images/{safe_rel}"
 
-    def make_relative_path(self, image_data: bytes) -> str:
+    def make_relative_path(self, image_data: bytes, ext: str = ".png") -> str:
+        norm_ext, _ = _resolve_image_format(image_data, ext=ext)
         file_hash = hashlib.md5(image_data).hexdigest()
-        filename = f"{int(time.time())}_{file_hash}.png"
+        filename = f"{int(time.time())}_{file_hash}{norm_ext}"
         now = beijing_now()
         relative_dir = Path(now.strftime("%Y"), now.strftime("%m"), now.strftime("%d"))
         return f"{relative_dir.as_posix()}/{filename}"
 
-    def save(self, image_data: bytes, base_url: str | None = None) -> StoredImage:
+    def save(
+        self,
+        image_data: bytes,
+        base_url: str | None = None,
+        *,
+        ext: str = "",
+        content_type: str = "",
+    ) -> StoredImage:
         config.cleanup_old_images()
-        rel = self.make_relative_path(image_data)
+        resolved_ext, resolved_ct = _resolve_image_format(image_data, ext=ext, content_type=content_type)
+        rel = self.make_relative_path(image_data, ext=resolved_ext)
         settings = self.settings()
         prov = "s3" if _clean(settings.get("provider")).lower() == "s3" else "webdav"
         mode = self.mode()
@@ -405,7 +451,7 @@ class ImageStorageService:
         if mode in {"webdav", "s3", "both"}:
             client = self._remote_client(settings, prov)
             try:
-                remote_url = client.put(rel, image_data)
+                remote_url = client.put(rel, image_data, content_type=resolved_ct)
             finally:
                 client.session.close()
             stored_remote = True
@@ -596,7 +642,7 @@ class ImageStorageService:
                         continue
                     try:
                         payload = path.read_bytes()
-                        remote_url = client.put(rel, payload)
+                        remote_url = client.put(rel, payload, content_type=content_type_for_image_path(rel))
                         dimensions = _image_dimensions(payload)
                         items[rel] = {
                             **item,

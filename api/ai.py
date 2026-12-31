@@ -18,6 +18,7 @@ from services.editable_file_task_service import editable_file_task_service
 from services.log_service import LoggedCall
 from services.realtime_monitor_service import realtime_monitor_service
 from services.register.grok_account_store import grok_account_store
+from services.protocol.conversation import normalize_output_format, parse_explicit_image_size
 from services.protocol import (
     anthropic_v1_messages,
     openai_v1_chat_complete,
@@ -36,6 +37,7 @@ class ImageGenerationRequest(BaseModel):
     n: int = Field(default=1, ge=1, le=10)
     size: str | None = None
     quality: str = "auto"
+    output_format: str | None = None
     response_format: str = "url"
     history_disabled: bool = True
     stream: bool | None = None
@@ -476,6 +478,13 @@ def create_router() -> APIRouter:
     ):
         identity = require_identity(authorization)
         payload = body.model_dump(mode="python")
+        try:
+            parsed_size = parse_explicit_image_size(payload.get("size"))
+            payload["output_format"] = normalize_output_format(payload.get("output_format"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+        if parsed_size is not None:
+            payload["size"] = f"{parsed_size[0]}x{parsed_size[1]}"
         payload["base_url"] = resolve_image_base_url(request)
         call = LoggedCall(identity, "/v1/images/generations", body.model, "文生图", request_text=body.prompt)
         attach_trace_headers(call, request)

@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from api.image_inputs import BROWSER_IMAGE_FETCH_HEADERS, _download_image_url
 from utils.helper import _decode_message_image_url
@@ -121,6 +121,58 @@ class DirectFirstImageFetchTest(unittest.TestCase):
         self.assertNotIn("proxy", calls[0])
         self.assertIn("Chrome/131.0.0.0", calls[0]["headers"]["User-Agent"])
         self.assertEqual(calls[1]["proxy"], "http://proxy:7902")
+
+
+class ImageOutputOptionsValidationTest(unittest.TestCase):
+    def test_payload_from_fields_accepts_custom_size_and_output_format(self) -> None:
+        from api.image_inputs import _payload_from_fields
+
+        payload = _payload_from_fields({
+            "prompt": "clean white bg",
+            "size": "900X900",
+            "output_format": "JPG",
+        })
+        self.assertEqual(payload["size"], "900x900")
+        self.assertEqual(payload["output_format"], "jpeg")
+
+        webp_payload = _payload_from_fields({"prompt": "p", "output_format": "webp"})
+        self.assertEqual(webp_payload["output_format"], "webp")
+
+        default_payload = _payload_from_fields({"prompt": "p"})
+        self.assertEqual(default_payload["output_format"], "png")
+        self.assertIsNone(default_payload["size"])
+
+    def test_payload_from_fields_rejects_invalid_size_and_format(self) -> None:
+        from api.image_inputs import _payload_from_fields
+
+        for bad_size in ("0x900", "-100x100", "50x50", "5000x5000", "900xabc"):
+            with self.assertRaises(HTTPException) as ctx:
+                _payload_from_fields({"prompt": "p", "size": bad_size})
+            self.assertEqual(ctx.exception.status_code, 400)
+
+        with self.assertRaises(HTTPException) as ctx:
+            _payload_from_fields({"prompt": "p", "output_format": "bmp"})
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_parse_multipart_preserves_output_format_and_size(self) -> None:
+        from fastapi.testclient import TestClient
+        from api.image_inputs import parse_image_edit_request
+
+        app = FastAPI()
+
+        @app.post("/echo")
+        async def _echo(request: Request):
+            payload, _, _ = await parse_image_edit_request(request)
+            return {"size": payload["size"], "output_format": payload["output_format"]}
+
+        client = TestClient(app)
+        resp = client.post(
+            "/echo",
+            data={"prompt": "test", "size": "900x900", "output_format": "JPEG"},
+            files={"image": ("in.png", b"\x89PNG", "image/png")},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"size": "900x900", "output_format": "jpeg"})
 
 
 if __name__ == "__main__":
