@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Lock
 from unittest.mock import patch
 
@@ -219,6 +219,78 @@ class AccountRemoteCheckTTLTest(unittest.TestCase):
                     patch.object(type(acc_config), "image_account_concurrency", new=property(lambda _self: 3)),
                     patch.object(svc, "fetch_remote_info", return_value=acc) as mock_fetch,
                 ):
+                    token = svc.get_available_access_token()
+                self.assertEqual(token, acc["access_token"])
+                mock_fetch.assert_called_once_with(acc["access_token"], "get_available_access_token")
+
+    def test_persisted_last_remote_checked_at_hit_formats(self) -> None:
+        now = datetime.now(timezone.utc)
+        fresh = now - timedelta(seconds=30)
+        cases = [
+            ("z_suffix", fresh.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            ("utc_offset", fresh.isoformat()),
+            ("non_utc_offset", fresh.astimezone(timezone(timedelta(hours=8))).isoformat()),
+            ("naive_iso", fresh.replace(tzinfo=None).isoformat()),
+        ]
+        from services.account_service import config as acc_config
+
+        for label, timestamp in cases:
+            with self.subTest(label=label):
+                acc = {
+                    "access_token": f"tok-{label}",
+                    "status": "正常",
+                    "type": "free",
+                    "quota": 5,
+                    "image_quota_unknown": False,
+                    "last_remote_check_result": "ok",
+                    "last_remote_checked_at": timestamp,
+                }
+                svc = self._make_service(acc)
+                with (
+                    patch.object(type(acc_config), "account_remote_check_ttl_secs", new=property(lambda _self: 90.0)),
+                    patch.object(type(acc_config), "image_account_concurrency", new=property(lambda _self: 3)),
+                    patch.object(svc, "fetch_remote_info") as mock_fetch,
+                ):
+                    self.assertTrue(svc._is_remote_check_fresh(acc["access_token"], acc))
+                    token = svc.get_available_access_token()
+                self.assertEqual(token, acc["access_token"])
+                mock_fetch.assert_not_called()
+
+    def test_persisted_last_remote_checked_at_miss_and_invalid_fallbacks(self) -> None:
+        now = datetime.now(timezone.utc)
+        expired = now - timedelta(seconds=120)
+        fresh = now - timedelta(seconds=30)
+        future = now + timedelta(seconds=30)
+        cases = [
+            ("expired_z", "ok", expired.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            ("expired_utc_offset", "ok", expired.isoformat()),
+            ("expired_naive_iso", "ok", expired.replace(tzinfo=None).isoformat()),
+            ("future_timestamp", "ok", future.isoformat()),
+            ("invalid_string", "ok", "not-a-datetime"),
+            ("empty_string", "ok", ""),
+            ("none_value", "ok", None),
+            ("non_ok_result", "error", fresh.isoformat()),
+        ]
+        from services.account_service import config as acc_config
+
+        for label, check_result, timestamp in cases:
+            with self.subTest(label=label):
+                acc = {
+                    "access_token": f"tok-{label}",
+                    "status": "正常",
+                    "type": "free",
+                    "quota": 5,
+                    "image_quota_unknown": False,
+                    "last_remote_check_result": check_result,
+                    "last_remote_checked_at": timestamp,
+                }
+                svc = self._make_service(acc)
+                with (
+                    patch.object(type(acc_config), "account_remote_check_ttl_secs", new=property(lambda _self: 90.0)),
+                    patch.object(type(acc_config), "image_account_concurrency", new=property(lambda _self: 3)),
+                    patch.object(svc, "fetch_remote_info", return_value=acc) as mock_fetch,
+                ):
+                    self.assertFalse(svc._is_remote_check_fresh(acc["access_token"], acc))
                     token = svc.get_available_access_token()
                 self.assertEqual(token, acc["access_token"])
                 mock_fetch.assert_called_once_with(acc["access_token"], "get_available_access_token")

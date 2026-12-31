@@ -1410,7 +1410,7 @@ class AccountService:
         if ts is not None:
             return (time.monotonic() - ts) < ttl
         if account.get("last_remote_check_result") == "ok" and account.get("last_remote_checked_at"):
-            checked_at = self._parse_iso_datetime(account.get("last_remote_checked_at"))
+            checked_at = self._parse_time(account.get("last_remote_checked_at"))
             if checked_at is not None:
                 age = (datetime.now(timezone.utc) - checked_at).total_seconds()
                 return 0 <= age < ttl
