@@ -306,15 +306,34 @@ export function normalizeSettings(raw: RawSettings | null | undefined): Settings
       image_concurrency_limit: numberValue(source.runtime_capacity?.image_concurrency_limit, 24, 1),
       request_queue_timeout_seconds: numberValue(source.runtime_capacity?.request_queue_timeout_seconds, 2, 0.1),
     },
-    image_storage: {
-      enabled: boolValue(imageStorage.enabled, false),
-      mode: ['webdav', 'both'].includes(cleanString(imageStorage.mode)) ? cleanString(imageStorage.mode) : 'local',
-      webdav_url: cleanString(imageStorage.webdav_url),
-      webdav_username: cleanString(imageStorage.webdav_username),
-      webdav_password: cleanString(imageStorage.webdav_password),
-      webdav_root_path: cleanString(imageStorage.webdav_root_path) || 'chatgpt2api/images',
-      public_base_url: cleanString(imageStorage.public_base_url),
-    },
+    image_storage: (() => {
+      const provider = cleanString(imageStorage.provider) === 's3' ? 's3' : 'webdav'
+      const rawMode = cleanString(imageStorage.mode)
+      const mode =
+        rawMode === 'both'
+          ? 'both'
+          : rawMode === 'webdav' || rawMode === 's3' || rawMode === 'remote'
+            ? provider
+            : 'local'
+      return {
+        enabled: boolValue(imageStorage.enabled, false),
+        provider,
+        mode,
+        webdav_url: cleanString(imageStorage.webdav_url),
+        webdav_username: cleanString(imageStorage.webdav_username),
+        webdav_password: cleanString(imageStorage.webdav_password),
+        webdav_root_path: cleanString(imageStorage.webdav_root_path) || 'chatgpt2api/images',
+        s3_endpoint: cleanString(imageStorage.s3_endpoint),
+        s3_region: cleanString(imageStorage.s3_region) || 'auto',
+        s3_bucket: cleanString(imageStorage.s3_bucket),
+        s3_access_key_id: cleanString(imageStorage.s3_access_key_id),
+        s3_secret_access_key: cleanString(imageStorage.s3_secret_access_key),
+        s3_prefix: Object.prototype.hasOwnProperty.call(imageStorage, 's3_prefix')
+          ? cleanString(imageStorage.s3_prefix)
+          : 'chatgpt2api/images',
+        public_base_url: cleanString(imageStorage.public_base_url),
+      }
+    })(),
     backup: {
       enabled: boolValue(backup.enabled, false),
       provider: 'cloudflare_r2',

@@ -149,11 +149,18 @@ export interface Settings {
   }
   image_storage?: {
     enabled: boolean
-    mode: 'local' | 'webdav' | 'both'
+    provider: 'webdav' | 's3'
+    mode: 'local' | 'webdav' | 's3' | 'both'
     webdav_url: string
     webdav_username: string
     webdav_password: string
     webdav_root_path: string
+    s3_endpoint: string
+    s3_region: string
+    s3_bucket: string
+    s3_access_key_id: string
+    s3_secret_access_key: string
+    s3_prefix: string
     public_base_url: string
   }
   backup?: {

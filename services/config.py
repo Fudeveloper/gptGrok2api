@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import os
 import threading
 from pathlib import Path
+from urllib.parse import urlparse
 import time
 
 from services.json_file import read_json_object, write_json_file
@@ -31,11 +32,18 @@ DEFAULT_BACKUP_INCLUDE = {
 
 DEFAULT_IMAGE_STORAGE = {
     "enabled": False,
+    "provider": "webdav",
     "mode": "local",
     "webdav_url": "",
     "webdav_username": "",
     "webdav_password": "",
     "webdav_root_path": "chatgpt2api/images",
+    "s3_endpoint": "",
+    "s3_region": "auto",
+    "s3_bucket": "",
+    "s3_access_key_id": "",
+    "s3_secret_access_key": "",
+    "s3_prefix": "chatgpt2api/images",
     "public_base_url": "",
 }
 
@@ -159,20 +167,39 @@ def _normalize_backup_state(value: object) -> dict[str, object]:
 
 def _normalize_image_storage_settings(value: object) -> dict[str, object]:
     source = value if isinstance(value, dict) else {}
-    mode = str(source.get("mode") or "local").strip().lower()
-    if mode not in {"local", "webdav", "both"}:
+    provider = str(source.get("provider") or "").strip().lower()
+    raw_mode = str(source.get("mode") or "local").strip().lower()
+    if provider not in {"webdav", "s3"}:
+        provider = "s3" if raw_mode == "s3" else "webdav"
+    if raw_mode in {"webdav", "s3", "remote"}:
+        mode = provider
+    elif raw_mode in {"local", "both"}:
+        mode = raw_mode
+    else:
         mode = "local"
     enabled = _normalize_bool(source.get("enabled"), False)
     if not enabled:
         mode = "local"
     root_path = str(source.get("webdav_root_path") or DEFAULT_IMAGE_STORAGE["webdav_root_path"]).strip().strip("/")
+    s3_prefix = (
+        str(source.get("s3_prefix") or "").strip().strip("/")
+        if "s3_prefix" in source
+        else str(DEFAULT_IMAGE_STORAGE["s3_prefix"])
+    )
     return {
         "enabled": enabled,
+        "provider": provider,
         "mode": mode,
         "webdav_url": str(source.get("webdav_url") or "").strip().rstrip("/"),
         "webdav_username": str(source.get("webdav_username") or "").strip(),
         "webdav_password": str(source.get("webdav_password") or "").strip(),
         "webdav_root_path": root_path or str(DEFAULT_IMAGE_STORAGE["webdav_root_path"]),
+        "s3_endpoint": str(source.get("s3_endpoint") or "").strip().rstrip("/"),
+        "s3_region": str(source.get("s3_region") or "auto").strip() or "auto",
+        "s3_bucket": str(source.get("s3_bucket") or "").strip().strip("/"),
+        "s3_access_key_id": str(source.get("s3_access_key_id") or "").strip(),
+        "s3_secret_access_key": str(source.get("s3_secret_access_key") or "").strip(),
+        "s3_prefix": s3_prefix,
         "public_base_url": str(source.get("public_base_url") or "").strip().rstrip("/"),
     }
 
@@ -333,6 +360,19 @@ def _promote_legacy_basic_settings(data: dict[str, object]) -> dict[str, object]
 
 def _validate_image_storage_settings(settings: dict[str, object]) -> None:
     if not _normalize_bool(settings.get("enabled"), False):
+        return
+    provider = str(settings.get("provider") or "webdav").strip().lower()
+    if provider == "s3":
+        endpoint = str(settings.get("s3_endpoint") or "").strip()
+        parsed = urlparse(endpoint)
+        if not endpoint or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("启用 S3 图片存储后必须填写有效的 Endpoint（如 https://<account_id>.r2.cloudflarestorage.com 或 https://s3.cn-east-1.qiniucs.com）")
+        if not str(settings.get("s3_bucket") or "").strip():
+            raise ValueError("启用 S3 图片存储后必须填写 Bucket 名称")
+        if not str(settings.get("s3_access_key_id") or "").strip():
+            raise ValueError("启用 S3 图片存储后必须填写 Access Key ID")
+        if not str(settings.get("s3_secret_access_key") or "").strip():
+            raise ValueError("启用 S3 图片存储后必须填写 Secret Access Key")
         return
     if not str(settings.get("webdav_url") or "").strip():
         raise ValueError("启用 WebDAV 图片存储后必须填写 WebDAV URL")

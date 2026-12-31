@@ -182,10 +182,21 @@ export const backupIncludeOptions: SettingsBackupIncludeOption[] = [
   { value: 'images', label: '图片文件目录' },
 ]
 
+export const imageStorageProviderOptions: SettingsSelectOption[] = [
+  { label: 'WebDAV', value: 'webdav' },
+  { label: 'S3 对象存储（Cloudflare R2 / 七牛云）', value: 's3' },
+]
+
 export const imageStorageModeOptions: SettingsSelectOption[] = [
   { label: '仅本地', value: 'local' },
   { label: '仅 WebDAV', value: 'webdav' },
   { label: '本地 + WebDAV', value: 'both' },
+]
+
+export const imageStorageS3ModeOptions: SettingsSelectOption[] = [
+  { label: '仅本地', value: 'local' },
+  { label: '仅 S3 云端', value: 's3' },
+  { label: '本地 + S3 云端', value: 'both' },
 ]
 
 export const proxyRuntimeEgressOptions: SettingsSelectOption[] = [

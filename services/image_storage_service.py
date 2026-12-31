@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
+import hmac
 import io
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 from curl_cffi import requests
 from fastapi import HTTPException
@@ -164,6 +166,167 @@ class WebDAVClient:
             self.session.close()
 
 
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _hmac_sha256(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+class S3ImageClient:
+    """Path-style AWS SigV4 client compatible with Cloudflare R2, Qiniu Kodo S3, and MinIO."""
+
+    def __init__(self, settings: dict[str, object]):
+        self.endpoint = _clean(settings.get("s3_endpoint")).rstrip("/")
+        self.region = _clean(settings.get("s3_region")) or "auto"
+        self.bucket = _clean(settings.get("s3_bucket")).strip("/")
+        self.access_key_id = _clean(settings.get("s3_access_key_id"))
+        self.secret_access_key = _clean(settings.get("s3_secret_access_key"))
+        self.prefix = _clean(settings.get("s3_prefix")).strip("/")
+        self.session = requests.Session()
+
+    def _validate(self) -> None:
+        parsed = urlparse(self.endpoint)
+        if not self.endpoint or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ImageStorageError("invalid S3 endpoint URL")
+        missing = []
+        if not self.bucket:
+            missing.append("Bucket")
+        if not self.access_key_id:
+            missing.append("Access Key ID")
+        if not self.secret_access_key:
+            missing.append("Secret Access Key")
+        if missing:
+            raise ImageStorageError("S3 配置不完整：缺少 " + "、".join(missing))
+
+    def object_key(self, rel: str) -> str:
+        safe_rel = _safe_relative_path(rel)
+        return f"{self.prefix}/{safe_rel}" if self.prefix else safe_rel
+
+    def _canonical_path(self, key: str = "") -> str:
+        base_path = urlparse(self.endpoint).path.rstrip("/")
+        path = f"{base_path}/{quote(self.bucket, safe='')}"
+        if key:
+            path += f"/{quote(key.lstrip('/'), safe='/')}"
+        return path
+
+    def remote_url(self, rel: str = "") -> str:
+        parsed = urlparse(self.endpoint)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        return f"{origin}{self._canonical_path(self.object_key(rel) if rel else '')}"
+
+    def _aws_v4_headers(
+        self,
+        method: str,
+        canonical_uri: str,
+        *,
+        query: dict[str, str] | None = None,
+        body: bytes = b"",
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        now = datetime.now(timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+        encoded_query = urlencode(sorted((query or {}).items()))
+        payload_hash = _sha256_hex(body)
+        host = urlparse(self.endpoint).netloc
+        headers: dict[str, str] = {
+            "host": host,
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": amz_date,
+        }
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers[k.lower()] = str(v).strip()
+        sorted_items = sorted((k.lower(), " ".join(str(v).strip().split())) for k, v in headers.items())
+        canonical_headers = "".join(f"{k}:{v}\n" for k, v in sorted_items)
+        signed_headers = ";".join(k for k, _ in sorted_items)
+        canonical_request = "\n".join([
+            method.upper(),
+            canonical_uri,
+            encoded_query,
+            canonical_headers,
+            signed_headers,
+            payload_hash,
+        ])
+        credential_scope = f"{date_stamp}/{self.region}/s3/aws4_request"
+        string_to_sign = "\n".join([
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            _sha256_hex(canonical_request.encode("utf-8")),
+        ])
+        k_date = _hmac_sha256(("AWS4" + self.secret_access_key).encode("utf-8"), date_stamp)
+        k_region = _hmac_sha256(k_date, self.region)
+        k_service = _hmac_sha256(k_region, "s3")
+        k_signing = _hmac_sha256(k_service, "aws4_request")
+        signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        request_headers = dict(headers)
+        request_headers["authorization"] = (
+            f"AWS4-HMAC-SHA256 Credential={self.access_key_id}/{credential_scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        )
+        return encoded_query, request_headers
+
+    def _request(
+        self,
+        method: str,
+        key: str = "",
+        *,
+        query: dict[str, str] | None = None,
+        body: bytes = b"",
+        extra_headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+    ):
+        self._validate()
+        parsed = urlparse(self.endpoint)
+        canonical_uri = self._canonical_path(key)
+        encoded_query, headers = self._aws_v4_headers(
+            method, canonical_uri, query=query, body=body, extra_headers=extra_headers
+        )
+        url = f"{parsed.scheme}://{parsed.netloc}{canonical_uri}"
+        if encoded_query:
+            url += f"?{encoded_query}"
+        return self.session.request(method.upper(), url, headers=headers, data=body, timeout=timeout)
+
+    def put(self, rel: str, payload: bytes, content_type: str = "image/png") -> str:
+        key = self.object_key(rel)
+        resp = self._request("PUT", key, body=payload, extra_headers={"Content-Type": content_type})
+        if resp.status_code >= 400:
+            detail = (resp.text or "").strip().replace("\n", " ")[:180]
+            raise ImageStorageError(f"S3 PUT failed: HTTP {resp.status_code}" + (f" ({detail})" if detail else ""))
+        return self.remote_url(rel)
+
+    def get(self, rel: str) -> bytes:
+        resp = self._request("GET", self.object_key(rel))
+        if resp.status_code == 404:
+            raise HTTPException(status_code=404, detail="image not found")
+        if resp.status_code >= 400:
+            raise ImageStorageError(f"S3 GET failed: HTTP {resp.status_code}")
+        return bytes(resp.content)
+
+    def delete(self, rel: str) -> bool:
+        resp = self._request("DELETE", self.object_key(rel))
+        if resp.status_code in {200, 202, 204, 404}:
+            return resp.status_code != 404
+        raise ImageStorageError(f"S3 DELETE failed: HTTP {resp.status_code}")
+
+    def test(self) -> dict[str, object]:
+        test_rel = ".chatgpt2api_s3_test.txt"
+        try:
+            self.put(test_rel, b"chatgpt2api s3 test\n", content_type="text/plain")
+            self.delete(test_rel)
+            return {"ok": True, "status": 200, "error": None}
+        except ImageStorageError as exc:
+            return {"ok": False, "status": 0, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "status": 0, "error": str(exc) or exc.__class__.__name__}
+        finally:
+            self.session.close()
+
+
 class ImageStorageService:
     def __init__(self, index_file: Path = IMAGE_INDEX_FILE):
         self.index_file = index_file
@@ -172,8 +335,17 @@ class ImageStorageService:
     def settings(self) -> dict[str, object]:
         return config.get_image_storage_settings()
 
+    def provider(self) -> str:
+        prov = _clean(self.settings().get("provider")).lower()
+        return "s3" if prov == "s3" else "webdav"
+
     def mode(self) -> str:
         return _clean(self.settings().get("mode")) or "local"
+
+    def _remote_client(self, settings: dict[str, object] | None = None, provider: str | None = None):
+        cfg = settings if settings is not None else self.settings()
+        prov = (provider or _clean(cfg.get("provider")) or "webdav").lower()
+        return S3ImageClient(cfg) if prov == "s3" else WebDAVClient(cfg)
 
     def _load_index(self) -> dict[str, dict[str, object]]:
         raw = _read_json_object(self.index_file)
@@ -206,11 +378,13 @@ class ImageStorageService:
     def save(self, image_data: bytes, base_url: str | None = None) -> StoredImage:
         config.cleanup_old_images()
         rel = self.make_relative_path(image_data)
+        settings = self.settings()
+        prov = "s3" if _clean(settings.get("provider")).lower() == "s3" else "webdav"
         mode = self.mode()
-        if mode not in {"local", "webdav", "both"}:
+        if mode not in {"local", "webdav", "s3", "both"}:
             mode = "local"
         stored_local = False
-        stored_webdav = False
+        stored_remote = False
         remote_url = ""
 
         if mode in {"local", "both"}:
@@ -219,9 +393,13 @@ class ImageStorageService:
             path.write_bytes(image_data)
             stored_local = True
 
-        if mode in {"webdav", "both"}:
-            remote_url = WebDAVClient(self.settings()).put(rel, image_data)
-            stored_webdav = True
+        if mode in {"webdav", "s3", "both"}:
+            client = self._remote_client(settings, prov)
+            try:
+                remote_url = client.put(rel, image_data)
+            finally:
+                client.session.close()
+            stored_remote = True
 
         dimensions = _image_dimensions(image_data)
         item = {
@@ -231,9 +409,11 @@ class ImageStorageService:
             "date": "-".join(rel.split("/")[:3]),
             "size": len(image_data),
             "created_at": _now_iso(),
-            "storage": "both" if stored_local and stored_webdav else ("webdav" if stored_webdav else "local"),
+            "storage": "both" if stored_local and stored_remote else (prov if stored_remote else "local"),
             "local": stored_local,
-            "webdav": stored_webdav,
+            "webdav": stored_remote and prov == "webdav",
+            "s3": stored_remote and prov == "s3",
+            "remote_provider": prov if stored_remote else "",
             "remote_url": remote_url,
         }
         if dimensions:
@@ -252,8 +432,18 @@ class ImageStorageService:
         if path.is_file():
             return path.read_bytes()
         item = self._load_clean_index().get(safe_rel, {})
+        if item.get("s3"):
+            client = S3ImageClient(self.settings())
+            try:
+                return client.get(safe_rel)
+            finally:
+                client.session.close()
         if item.get("webdav"):
-            return WebDAVClient(self.settings()).get(safe_rel)
+            client = WebDAVClient(self.settings())
+            try:
+                return client.get(safe_rel)
+            finally:
+                client.session.close()
         raise HTTPException(status_code=404, detail="image not found")
 
     def exists(self, rel: str) -> bool:
@@ -263,7 +453,7 @@ class ImageStorageService:
         if _local_image_path(safe_rel).is_file():
             return True
         item = self._load_clean_index().get(safe_rel, {})
-        return bool(item.get("webdav"))
+        return bool(item.get("s3") or item.get("webdav"))
 
     def has_local(self, rel: str) -> bool:
         safe_rel = _safe_relative_path(rel)
@@ -317,11 +507,13 @@ class ImageStorageService:
                 if verify_existing:
                     local = _local_image_path(rel).is_file()
                     webdav = bool(item.get("webdav"))
-                    if not local and not webdav:
+                    s3 = bool(item.get("s3"))
+                    remote_prov = "s3" if s3 else ("webdav" if webdav else "")
+                    if not local and not remote_prov:
                         indexed.pop(rel, None)
                         changed = True
                         continue
-                    storage = "both" if local and webdav else ("webdav" if webdav else "local")
+                    storage = "both" if local and remote_prov else (remote_prov or "local")
                     if item.get("local") != local or item.get("storage") != storage:
                         item = {
                             **item,
@@ -356,12 +548,18 @@ class ImageStorageService:
         with self._index_lock:
             items = self._load_clean_index()
             item = items.get(safe_rel, {})
-            if item.get("webdav"):
+            settings = self.settings()
+            for prov in ("s3", "webdav"):
+                if not item.get(prov):
+                    continue
+                client = self._remote_client(settings, prov)
                 try:
-                    removed = WebDAVClient(self.settings()).delete(safe_rel) or removed
+                    removed = client.delete(safe_rel) or removed
                 except ImageStorageError:
                     if not removed:
                         raise
+                finally:
+                    client.session.close()
             if safe_rel in items:
                 items.pop(safe_rel, None)
                 self._save_index(items)
@@ -369,48 +567,57 @@ class ImageStorageService:
 
     def sync_all(self) -> dict[str, int]:
         settings = self.settings()
-        if self.mode() not in {"webdav", "both"}:
-            raise ImageStorageError("WebDAV 图片存储未启用")
+        prov = "s3" if _clean(settings.get("provider")).lower() == "s3" else "webdav"
+        if self.mode() not in {"webdav", "s3", "both"}:
+            raise ImageStorageError("云端图片存储未启用")
         uploaded = 0
         skipped = 0
         failed = 0
         with self._index_lock:
             items = self._load_clean_index()
-            client = WebDAVClient(settings)
-            for path in sorted(config.images_dir.rglob("*")):
-                if not path.is_file() or not _is_image_rel(path.name):
-                    continue
-                rel = path.relative_to(config.images_dir).as_posix()
-                item = items.get(rel, {})
-                if item.get("webdav"):
-                    skipped += 1
-                    continue
-                try:
-                    payload = path.read_bytes()
-                    remote_url = client.put(rel, payload)
-                    dimensions = _image_dimensions(payload)
-                    items[rel] = {
-                        **item,
-                        "rel": rel,
-                        "path": rel,
-                        "name": path.name,
-                        "date": "-".join(rel.split("/")[:3]) if len(rel.split("/")) >= 4 else _mtime_date(path),
-                        "size": len(payload),
-                        "created_at": str(item.get("created_at") or _mtime_datetime(path)),
-                        "storage": "both",
-                        "local": True,
-                        "webdav": True,
-                        "remote_url": remote_url,
-                        **({"width": dimensions[0], "height": dimensions[1]} if dimensions else {}),
-                    }
-                    uploaded += 1
-                except Exception:
-                    failed += 1
-            self._save_index(items)
+            client = self._remote_client(settings, prov)
+            try:
+                for path in sorted(config.images_dir.rglob("*")):
+                    if not path.is_file() or not _is_image_rel(path.name):
+                        continue
+                    rel = path.relative_to(config.images_dir).as_posix()
+                    item = items.get(rel, {})
+                    if item.get(prov):
+                        skipped += 1
+                        continue
+                    try:
+                        payload = path.read_bytes()
+                        remote_url = client.put(rel, payload)
+                        dimensions = _image_dimensions(payload)
+                        items[rel] = {
+                            **item,
+                            "rel": rel,
+                            "path": rel,
+                            "name": path.name,
+                            "date": "-".join(rel.split("/")[:3]) if len(rel.split("/")) >= 4 else _mtime_date(path),
+                            "size": len(payload),
+                            "created_at": str(item.get("created_at") or _mtime_datetime(path)),
+                            "storage": "both",
+                            "local": True,
+                            "webdav": bool(item.get("webdav")) or prov == "webdav",
+                            "s3": bool(item.get("s3")) or prov == "s3",
+                            "remote_provider": prov,
+                            "remote_url": remote_url,
+                            **({"width": dimensions[0], "height": dimensions[1]} if dimensions else {}),
+                        }
+                        uploaded += 1
+                    except Exception:
+                        failed += 1
+                self._save_index(items)
+            finally:
+                client.session.close()
         return {"uploaded": uploaded, "skipped": skipped, "failed": failed}
 
+    def test_connection(self) -> dict[str, object]:
+        return self._remote_client().test()
+
     def test_webdav(self) -> dict[str, object]:
-        return WebDAVClient(self.settings()).test()
+        return self.test_connection()
 
 
 image_storage_service = ImageStorageService()
