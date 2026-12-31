@@ -742,7 +742,7 @@ class OpenAIBackendAPI:
         if not base_model:
             return "auto"
         if base_model == "gpt-image-2":
-            return "gpt-5-3"
+            return "gpt-6"
         if base_model == CODEX_IMAGE_MODEL:
             return base_model
         return "auto"
@@ -3318,16 +3318,8 @@ class OpenAIBackendAPI:
 
     def download_image_bytes(self, urls: list[str]) -> list[bytes]:
         images = []
-        headers = {"User-Agent": self.user_agent, "Accept": "*/*"}
         for url in urls:
-            response = self._direct_then_proxy_blob_request(
-                "GET",
-                url,
-                context="image_download",
-                headers=headers,
-                direct_timeout=(10, 60),
-                proxy_timeout=120,
-            )
+            response = self.session.get(url, timeout=120)
             ensure_ok(response, "image_download")
             if response.content not in images:
                 images.append(response.content)

@@ -290,9 +290,8 @@ class S3ImageStorageTest(unittest.TestCase):
                 c.session = shared_fake
                 return c
 
-            svc = ImageStorageService()
+            svc = ImageStorageService(index_file=index_file)
             with (
-                patch("services.image_storage_service.IMAGE_INDEX_FILE", index_file),
                 patch.object(type(config), "images_dir", new=property(lambda _self: images_dir)),
                 patch.object(config, "cleanup_old_images"),
                 patch.object(config, "get_image_storage_settings", return_value=s3_settings),

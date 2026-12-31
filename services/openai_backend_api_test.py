@@ -93,27 +93,24 @@ class OpenAIBackendSpeedupTest(unittest.TestCase):
         self.assertEqual(urls, ["https://cdn.example.com/attach.png"])
         mock_att.assert_called_once_with("conv-1", "file_0000123")
 
-    def test_download_image_bytes_direct_then_proxy_fallback(self) -> None:
+    def test_image_model_slug_uses_gpt6_for_gpt_image_2(self) -> None:
         api = _make_backend()
-        with (
-            patch("services.openai_backend_api.proxy_settings.should_skip_ssl_verify", return_value=False),
-            patch("services.openai_backend_api.requests.request", return_value=_FakeResp(200, b"direct-png")) as mock_req,
+        self.assertEqual(api._image_model_slug("gpt-image-2"), "gpt-6")
+        self.assertEqual(api._image_model_slug("codex-gpt-image-2"), "codex-gpt-image-2")
+        self.assertEqual(api._image_model_slug(""), "auto")
+        self.assertEqual(api._image_model_slug("gpt-image-1"), "auto")
+
+    def test_download_image_bytes_uses_session_directly(self) -> None:
+        api = _make_backend()
+        url = "https://chatgpt.com/backend-api/estuary/content?id=file_1"
+        with patch(
+            "services.openai_backend_api.requests.request",
+            side_effect=AssertionError("download_image_bytes must not attempt direct request"),
         ):
-            imgs = api.download_image_bytes(["https://files.oaiusercontent.com/pic.png"])
+            imgs = api.download_image_bytes([url])
 
-        self.assertEqual(imgs, [b"direct-png"])
-        mock_req.assert_called_once()
-        self.assertEqual(api.session.calls, [])
-
-        with (
-            patch("services.openai_backend_api.proxy_settings.should_skip_ssl_verify", return_value=False),
-            patch("services.openai_backend_api.requests.request", side_effect=RuntimeError("timeout")),
-        ):
-            imgs_fb = api.download_image_bytes(["https://files.oaiusercontent.com/pic2.png"])
-
-        self.assertEqual(imgs_fb, [b"via-proxy-get"])
-        self.assertEqual(len(api.session.calls), 1)
-        self.assertEqual(api.session.calls[0][0], "GET")
+        self.assertEqual(imgs, [b"via-proxy-get"])
+        self.assertEqual(api.session.calls, [("GET", url, {"timeout": 120})])
 
     def test_upload_image_blob_put_direct_then_proxy_fallback(self) -> None:
         import base64
